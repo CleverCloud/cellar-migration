@@ -129,15 +129,17 @@ impl MigrationVerifier {
         // Compare ETag/MD5 between source and destination when multipart uploads are not involved
         let src_etag = normalize_etag(src_metadata.e_tag());
         let dst_etag = normalize_etag(dst_metadata.e_tag());
-        if let (Some(src_etag), Some(dst_etag)) = (&src_etag, &dst_etag) {
-            if !src_etag.contains('-') && !dst_etag.contains('-') && src_etag != dst_etag {
-                let msg = format!(
-                    "ETag mismatch despite single-part upload: src={}, dst={}",
-                    src_etag, dst_etag
-                );
-                println!("  ✗ {}", msg);
-                return Ok(VerificationResult::MetadataMismatch(msg));
-            }
+        if let (Some(src_etag), Some(dst_etag)) = (&src_etag, &dst_etag)
+            && !src_etag.contains('-')
+            && !dst_etag.contains('-')
+            && src_etag != dst_etag
+        {
+            let msg = format!(
+                "ETag mismatch despite single-part upload: src={}, dst={}",
+                src_etag, dst_etag
+            );
+            println!("  ✗ {}", msg);
+            return Ok(VerificationResult::MetadataMismatch(msg));
         }
 
         println!("  ✓ Metadata matches");
@@ -373,10 +375,10 @@ impl MigrationVerifier {
 
         // Check that all source objects exist in destination
         for src_obj in &src_objects {
-            if let Some(src_key) = &src_obj.key {
-                if !dst_keys.contains(src_key) {
-                    missing_objects.push(src_key.clone());
-                }
+            if let Some(src_key) = &src_obj.key
+                && !dst_keys.contains(src_key)
+            {
+                missing_objects.push(src_key.clone());
             }
         }
 

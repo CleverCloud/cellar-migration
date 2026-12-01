@@ -1,13 +1,12 @@
 pub mod uploader;
 
-use std::{fmt::Debug, pin::Pin};
+use std::{fmt::Debug, pin::Pin, time::Duration};
 
-use anyhow::anyhow;
-use async_trait::async_trait;
 use aws_config::{
-    retry::{RetryConfigBuilder, RetryMode},
-    timeout::TimeoutConfig,
     BehaviorVersion, Region, SdkConfig,
+    retry::{RetryConfigBuilder, RetryMode},
+    stalled_stream_protection::StalledStreamProtectionConfig,
+    timeout::TimeoutConfig,
 };
 use aws_credential_types::Credentials;
 use aws_sdk_s3::{
@@ -19,30 +18,41 @@ use aws_sdk_s3::{
         create_multipart_upload::{CreateMultipartUploadError, CreateMultipartUploadOutput},
         delete_object::DeleteObjectError,
         get_object::{GetObjectError, GetObjectOutput},
-        get_object_acl::{GetObjectAclError, GetObjectAclOutput},
-        head_object::HeadObjectOutput,
+        get_object_acl::GetObjectAclOutput,
+        list_objects_v2::ListObjectsV2Error,
         put_object::{PutObjectError, PutObjectOutput},
         upload_part::{UploadPartError, UploadPartOutput},
     },
     primitives::ByteStream,
-    types::{Bucket, CompletedMultipartUpload, CompletedPart, Permission},
+    types::{Bucket, CompletedMultipartUpload, CompletedPart, ObjectCannedAcl, Permission},
 };
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use aws_smithy_types_convert::date_time::DateTimeExt;
-use bytes::Bytes;
 use futures::Stream;
-use tracing::{debug, error, event, instrument, Level};
+use tracing::{Level, event, instrument};
 
-use crate::provider::{
-    Provider, ProviderObject, ProviderObjectMetadata, ProviderResponse, ProviderResponseStream,
-    ProviderResponseStreamChunk,
-};
+use crate::provider::{ProviderObject, ProviderObjectMetadata};
 
 type S3Client = aws_sdk_s3::Client;
 
-const MAX_FETCH_KEYS: usize = 1000;
-const REQUESTS_MAX_RETRIES: usize = 5;
+/// Maximum number of keys S3 returns in a single ListObjectsV2 call
+pub const MAX_FETCH_KEYS: usize = 1000;
+const REQUESTS_MAX_ATTEMPTS: u32 = 5;
+const PUBLIC_READ_GROUP_URI: &str = "http://acs.amazonaws.com/groups/global/AllUsers";
 
+/// An object fetched from the source: its metadata and its body stream.
+pub struct SourceObject {
+    pub metadata: ProviderObjectMetadata,
+    pub body: ByteStream,
+}
+
+/// Page of a bucket listing
+pub type ListingStream<'a> =
+    Pin<Box<dyn Stream<Item = anyhow::Result<Vec<ProviderObject>>> + Send + 'a>>;
+
+/// S3 client bound (optionally) to a bucket. The underlying SDK client is
+/// reference counted and handles its own connection pool, so cloning is cheap
+/// and a single instance can be shared between all the upload tasks.
 #[derive(Clone)]
 pub struct RadosGW {
     bucket: Option<String>,
@@ -53,8 +63,7 @@ impl Debug for RadosGW {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RadosGW")
             .field("bucket", &self.bucket)
-            .field("client", &"S3Client")
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -72,7 +81,15 @@ impl RadosGW {
         }
     }
 
-    #[instrument(level = "trace")]
+    /// Same client (and connection pool) but targeting another bucket
+    pub fn with_bucket(&self, bucket: impl Into<String>) -> RadosGW {
+        RadosGW {
+            bucket: Some(bucket.into()),
+            client: self.client.clone(),
+        }
+    }
+
+    #[instrument(skip(access_key, secret_key), level = "trace")]
     fn get_client(
         access_key: String,
         secret_key: String,
@@ -80,59 +97,68 @@ impl RadosGW {
         region: Option<String>,
     ) -> S3Client {
         let creds = Credentials::from_keys(access_key, secret_key, None);
+        // There is no global operation timeout: uploading a big part can legitimately take
+        // several minutes. Each attempt is bounded instead.
         let timeout_config = TimeoutConfig::builder()
-            .operation_timeout(std::time::Duration::from_secs(30))
-            .operation_attempt_timeout(std::time::Duration::from_secs(600)) // It might take some time for huge upload parts
-            .connect_timeout(std::time::Duration::from_secs(3))
+            .operation_attempt_timeout(Duration::from_secs(30 * 60))
+            .connect_timeout(Duration::from_secs(10))
             .build();
         let retry_config = RetryConfigBuilder::new()
             .mode(RetryMode::Standard)
-            .max_attempts(REQUESTS_MAX_RETRIES as _)
+            .max_attempts(REQUESTS_MAX_ATTEMPTS)
             .build();
-        let mut sdk_config = SdkConfig::builder()
-            .retry_config(retry_config)
-            .timeout_config(timeout_config);
-        //http_config.pool_idle_timeout(std::time::Duration::from_secs(10));
-        //let http_client = rusoto_core::HttpClient::new_with_config(http_config).unwrap();
 
-        match (&endpoint, &region) {
+        let (endpoint_url, region) = match (endpoint, region) {
             // Can happen for other S3 like services
-            (Some(endpoint), Some(region)) => {
-                let region = aws_sdk_s3::config::Region::new(region.clone());
-                sdk_config
-                    .set_region(region)
-                    .set_endpoint_url(Some(endpoint.clone()));
-            }
-            (Some(endpoint), None) => {
-                sdk_config.set_endpoint_url(Some(endpoint.clone()));
-                sdk_config.set_region(Some(Region::from_static("eu-west-1")));
-            }
-            (None, Some(region)) => {
-                let region = aws_sdk_s3::config::Region::new(region.clone());
-                sdk_config.set_region(region);
-            }
-            _ => unreachable!(),
+            (Some(endpoint), Some(region)) => (Some(endpoint), region),
+            // Cellar: the region is not used but has to be set
+            (Some(endpoint), None) => (Some(endpoint), "eu-west-1".to_string()),
+            (None, Some(region)) => (None, region),
+            (None, None) => unreachable!("Either an endpoint or a region has to be given"),
         };
 
-        event!(Level::DEBUG, "Using client with region: {:?}", region);
+        event!(
+            Level::DEBUG,
+            "Using client with endpoint: {:?}, region: {}",
+            endpoint_url,
+            region
+        );
 
+        let mut sdk_config = SdkConfig::builder()
+            .retry_config(retry_config)
+            .timeout_config(timeout_config)
+            .region(Region::new(region))
+            .behavior_version(BehaviorVersion::latest())
+            // Fail transfers that stay completely stalled for too long instead of hanging forever
+            .stalled_stream_protection(
+                StalledStreamProtectionConfig::enabled()
+                    .grace_period(Duration::from_secs(60))
+                    .build(),
+            );
+        sdk_config.set_endpoint_url(endpoint_url);
         let sdk_config = sdk_config.build();
-        debug!("sdk_config: {:?}", sdk_config);
+
         let config = aws_sdk_s3::config::Builder::from(&sdk_config)
             .credentials_provider(creds)
-            .behavior_version(BehaviorVersion::v2023_11_09())
+            // Bodies are streamed from the source, we can't compute checksums upfront
             .request_checksum_calculation(
                 aws_sdk_s3::config::RequestChecksumCalculation::WhenRequired,
             )
-            .force_path_style(true) // TODO: make it configurable
+            .force_path_style(true)
             .build();
         S3Client::from_conf(config)
     }
 
-    #[instrument(skip(self), level = "debug")]
+    fn bucket(&self) -> &str {
+        self.bucket
+            .as_deref()
+            .expect("This operation requires a client bound to a bucket")
+    }
+
+    #[instrument(skip(self, object_metadata, body), level = "debug")]
     pub async fn put_object(
         &self,
-        key: String,
+        key: &str,
         object_metadata: &ProviderObjectMetadata,
         size: i64,
         body: ByteStream,
@@ -141,17 +167,9 @@ impl RadosGW {
             .put_object()
             .body(body)
             .key(key)
-            .bucket(
-                self.bucket
-                    .clone()
-                    .expect("put_object should have a bucket"),
-            )
+            .bucket(self.bucket())
             .content_length(size)
-            .set_acl(if object_metadata.acl_public {
-                Some(aws_sdk_s3::types::ObjectCannedAcl::PublicRead)
-            } else {
-                None
-            })
+            .set_acl(canned_acl(object_metadata))
             .set_cache_control(object_metadata.cache_control.clone())
             .set_content_disposition(object_metadata.content_disposition.clone())
             .set_content_encoding(object_metadata.content_encoding.clone())
@@ -163,35 +181,23 @@ impl RadosGW {
                     .expires
                     .map(aws_smithy_types::date_time::DateTime::from_chrono_utc),
             )
-            .set_metadata(if object_metadata.user_metadata.is_empty() {
-                None
-            } else {
-                Some(object_metadata.user_metadata.clone())
-            })
+            .set_metadata(user_metadata(object_metadata))
             .send()
             .await
     }
 
-    #[instrument(skip(self), level = "debug")]
+    #[instrument(skip(self, object_metadata), level = "debug")]
     pub async fn create_multipart_upload(
         &self,
-        key: String,
+        key: &str,
         object_metadata: &ProviderObjectMetadata,
     ) -> Result<CreateMultipartUploadOutput, SdkError<CreateMultipartUploadError, HttpResponse>>
     {
         self.client
             .create_multipart_upload()
             .key(key)
-            .bucket(
-                self.bucket
-                    .clone()
-                    .expect("create_multipart_upload should have a bucket"),
-            )
-            .set_acl(if object_metadata.acl_public {
-                Some(aws_sdk_s3::types::ObjectCannedAcl::PublicRead)
-            } else {
-                None
-            })
+            .bucket(self.bucket())
+            .set_acl(canned_acl(object_metadata))
             .set_cache_control(object_metadata.cache_control.clone())
             .set_content_disposition(object_metadata.content_disposition.clone())
             .set_content_encoding(object_metadata.content_encoding.clone())
@@ -202,32 +208,24 @@ impl RadosGW {
                     .expires
                     .map(aws_smithy_types::date_time::DateTime::from_chrono_utc),
             )
-            .set_metadata(if object_metadata.user_metadata.is_empty() {
-                None
-            } else {
-                Some(object_metadata.user_metadata.clone())
-            })
+            .set_metadata(user_metadata(object_metadata))
             .send()
             .await
     }
 
-    #[instrument(skip(self), level = "debug")]
+    #[instrument(skip(self, body), level = "debug")]
     pub async fn put_object_part(
         &self,
-        key: String,
+        key: &str,
         size: i64,
         body: ByteStream,
-        upload_id: String,
+        upload_id: &str,
         part_number: i32,
     ) -> Result<UploadPartOutput, SdkError<UploadPartError, HttpResponse>> {
         self.client
             .upload_part()
             .key(key)
-            .bucket(
-                self.bucket
-                    .clone()
-                    .expect("put_object_part should have a bucket"),
-            )
+            .bucket(self.bucket())
             .body(body)
             .upload_id(upload_id)
             .part_number(part_number)
@@ -236,37 +234,23 @@ impl RadosGW {
             .await
     }
 
-    #[instrument(skip(self), level = "debug")]
+    #[instrument(skip(self, parts), level = "debug")]
     pub async fn complete_multipart_upload(
         &self,
-        key: String,
-        upload_id: String,
-        parts: Vec<(usize, UploadPartOutput)>,
+        key: &str,
+        upload_id: &str,
+        parts: Vec<CompletedPart>,
     ) -> Result<CompleteMultipartUploadOutput, SdkError<CompleteMultipartUploadError, HttpResponse>>
     {
-        let parts = parts
-            .iter()
-            .map(|(part_number, part)| {
-                CompletedPart::builder()
-                    .set_e_tag(part.e_tag.clone())
-                    .part_number(*part_number as _)
-                    .build()
-            })
-            .collect();
-
-        let completed_multipart_upload_parts = CompletedMultipartUpload::builder()
-            .set_parts(Some(parts))
-            .build();
-
         self.client
             .complete_multipart_upload()
             .key(key)
-            .bucket(
-                self.bucket
-                    .clone()
-                    .expect("complete_multipart_upload should have a bucket"),
+            .bucket(self.bucket())
+            .multipart_upload(
+                CompletedMultipartUpload::builder()
+                    .set_parts(Some(parts))
+                    .build(),
             )
-            .multipart_upload(completed_multipart_upload_parts)
             .upload_id(upload_id)
             .send()
             .await
@@ -275,95 +259,145 @@ impl RadosGW {
     #[instrument(skip(self), level = "debug")]
     pub async fn abort_multipart_upload(
         &self,
-        key: String,
-        upload_id: String,
+        key: &str,
+        upload_id: &str,
     ) -> Result<AbortMultipartUploadOutput, SdkError<AbortMultipartUploadError, HttpResponse>> {
         self.client
             .abort_multipart_upload()
             .key(key)
-            .bucket(
-                self.bucket
-                    .clone()
-                    .expect("abort_multipart_upload should have a bucket"),
-            )
+            .bucket(self.bucket())
             .upload_id(upload_id)
             .send()
             .await
     }
 
+    /// Fetch one page of the listing. Returns the objects and whether there are more to fetch.
     #[instrument(skip(self), level = "trace")]
-    async fn list_objects(
+    async fn list_objects_page(
         &self,
-        max_results: Option<i32>,
+        max_keys: i32,
         start_after: Option<String>,
-    ) -> anyhow::Result<Vec<aws_sdk_s3::types::Object>> {
-        event!(
-            Level::TRACE,
-            "Sending ListObjectV2Request: bucket={:?}, start_after={:?}, max_keys={:?}",
-            self.bucket,
-            start_after,
-            max_results
-        );
-
-        let objects = self
+    ) -> Result<(Vec<aws_sdk_s3::types::Object>, bool), SdkError<ListObjectsV2Error, HttpResponse>>
+    {
+        let output = self
             .client
             .list_objects_v2()
-            .bucket(
-                self.bucket
-                    .clone()
-                    .expect("list_objects should have a bucket"),
-            )
-            .set_start_after(start_after.clone())
-            .set_max_keys(max_results)
+            .bucket(self.bucket())
+            .set_start_after(start_after)
+            .max_keys(max_keys)
             .send()
-            .await
-            .map(|res| res.contents.unwrap_or_default());
+            .await?;
 
-        event!(
-            Level::TRACE,
-            "Got ListObjectV2Request result result: {:?}",
-            objects
-        );
+        let is_truncated = output.is_truncated.unwrap_or(false);
+        Ok((output.contents.unwrap_or_default(), is_truncated))
+    }
 
-        let objects = objects.unwrap();
+    /// Stream the objects of the bucket, in lexicographical order, page by page.
+    ///
+    /// - `page_size`: number of keys requested for each ListObjectsV2 call (max 1000)
+    /// - `max_keys`: maximum number of keys returned in total. None for no limit
+    ///
+    /// Errors returned by the S3 API are kept as `SdkError<ListObjectsV2Error, _>` inside
+    /// the `anyhow::Error` so callers can downcast them (e.g. to detect NoSuchBucket).
+    pub fn list_objects(
+        &self,
+        page_size: usize,
+        max_keys: Option<usize>,
+        start_after: Option<String>,
+    ) -> ListingStream<'_> {
+        let page_size = page_size.clamp(1, MAX_FETCH_KEYS);
 
-        event!(Level::TRACE, "{:?}", objects.last());
+        Box::pin(futures::stream::unfold(
+            Some((start_after, 0usize)),
+            move |state| async move {
+                let (start_after, total_keys) = state?;
+                let request_size = match max_keys {
+                    Some(max) if total_keys >= max => return None,
+                    Some(max) => page_size.min(max - total_keys),
+                    None => page_size,
+                };
 
-        return Ok(objects);
+                event!(
+                    Level::DEBUG,
+                    "Listing objects (bucket={:?}): start_after={:?}, max_keys={}, total_keys={}",
+                    self.bucket,
+                    start_after,
+                    request_size,
+                    total_keys
+                );
+
+                match self
+                    .list_objects_page(request_size as i32, start_after.clone())
+                    .await
+                {
+                    Ok((objects, is_truncated)) => {
+                        let objects = match objects
+                            .iter()
+                            .map(ProviderObject::try_from)
+                            .collect::<anyhow::Result<Vec<_>>>()
+                        {
+                            Ok(objects) => objects,
+                            // Stop the listing after this error
+                            Err(error) => return Some((Err(error), None)),
+                        };
+
+                        event!(
+                            Level::DEBUG,
+                            "Listing objects (bucket={:?}): got {} objects, truncated={}",
+                            self.bucket,
+                            objects.len(),
+                            is_truncated
+                        );
+
+                        let last_key = objects.last().map(|o| o.get_key().to_string())?;
+                        let next_state =
+                            is_truncated.then(|| (Some(last_key), total_keys + objects.len()));
+                        Some((Ok(objects), next_state))
+                    }
+                    // Stop the listing after this error
+                    Err(error) => Some((Err(anyhow::Error::from(error)), None)),
+                }
+            },
+        ))
     }
 
     #[instrument(skip(self), level = "debug")]
     pub async fn delete_object(
         &self,
-        object: ProviderObject,
-    ) -> Result<ProviderObject, SdkError<DeleteObjectError, HttpResponse>> {
+        key: &str,
+    ) -> Result<(), SdkError<DeleteObjectError, HttpResponse>> {
         self.client
             .delete_object()
-            .bucket(
-                self.bucket
-                    .clone()
-                    .expect("delete_object should have a bucket"),
-            )
-            .key(object.get_key())
+            .bucket(self.bucket())
+            .key(key)
             .send()
             .await
-            .map(|_| object)
+            .map(|_| ())
     }
 
     #[instrument(skip(self), level = "debug")]
     pub async fn list_buckets(&self) -> anyhow::Result<Vec<Bucket>> {
-        self.client
+        let mut buckets = Vec::new();
+        let mut pages = self.client.list_buckets().into_paginator().send();
+        while let Some(page) = pages.next().await {
+            buckets.extend(page?.buckets.unwrap_or_default());
+        }
+        Ok(buckets)
+    }
+
+    pub async fn get_buckets(&self) -> anyhow::Result<Vec<String>> {
+        Ok(self
             .list_buckets()
-            .send()
-            .await
-            .map_err(anyhow::Error::from)
-            .map(|result| result.buckets.unwrap_or_default())
+            .await?
+            .into_iter()
+            .filter_map(|b| b.name)
+            .collect())
     }
 
     #[instrument(skip(self), level = "debug")]
     pub async fn create_bucket(
         &self,
-        bucket: String,
+        bucket: &str,
     ) -> Result<(), SdkError<CreateBucketError, HttpResponse>> {
         // TODO: check if original bucket is public and if it is, apply the same ACL here
         // There might also be some policies, we need to create them.
@@ -374,261 +408,66 @@ impl RadosGW {
             .await
             .map(|_| ())
     }
-    #[instrument(skip(self), level = "debug")]
-    pub async fn head_object_metadata(
-        &self,
-        object: &ProviderObject,
-    ) -> anyhow::Result<HeadObjectOutput> {
-        self.client
-            .head_object()
-            .bucket(
-                self.bucket
-                    .clone()
-                    .expect("head_object_metadata should have a bucket"),
-            )
-            .key(object.get_key())
-            .send()
-            .await
-            .map_err(|error| {
-                anyhow!(
-                    "Error fetching object metadata {}: {:?}",
-                    object.get_key(),
-                    error
-                )
-            })
-    }
 
-    #[instrument(skip(self), level = "debug")]
-    pub async fn get_object_acl(
-        &self,
-        object: &ProviderObject,
-    ) -> Result<GetObjectAclOutput, SdkError<GetObjectAclError, HttpResponse>> {
-        self.client
+    /// Returns whether the object has a public-read ACL. Errors are logged and
+    /// treated as a private object.
+    async fn is_object_public(&self, key: &str) -> bool {
+        match self
+            .client
             .get_object_acl()
-            .bucket(
-                self.bucket
-                    .clone()
-                    .expect("get_object_acl should have a bucket"),
-            )
-            .key(object.get_key())
+            .bucket(self.bucket())
+            .key(key)
             .send()
             .await
-    }
-
-    #[instrument(skip(self), level = "debug")]
-    pub async fn get_object(&self, object: &ProviderObject) -> anyhow::Result<GetObjectOutput> {
-        self.client
-            .get_object()
-            .bucket(
-                self.bucket
-                    .clone()
-                    .expect("get_object should have a bucket"),
-            )
-            .key(object.get_key())
-            .send()
-            .await
-            .map_err(|error| anyhow!("Error fetching object {}: {:?}", object.get_key(), error))
-    }
-}
-
-struct RadosGWResponseInner {
-    output: GetObjectOutput,
-}
-
-impl RadosGWResponseInner {
-    pub fn new(output: GetObjectOutput) -> RadosGWResponseInner {
-        RadosGWResponseInner { output }
-    }
-}
-
-impl Stream for RadosGWResponseInner {
-    type Item = Result<Bytes, std::io::Error>;
-
-    fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        Pin::new(&mut self.output.body)
-            .poll_next(cx)
-            .map_err(Into::into)
-    }
-}
-
-#[derive(Debug)]
-pub struct RadosGWResponse {
-    response: Option<GetObjectOutput>,
-    error: Option<anyhow::Error>,
-}
-
-impl RadosGWResponse {
-    pub fn new(response: Result<GetObjectOutput, anyhow::Error>) -> RadosGWResponse {
-        let (res, error) = match response {
-            Ok(res) => (Some(res), None),
-            Err(err) => (None, Some(err)),
-        };
-        RadosGWResponse {
-            response: res,
-            error,
-        }
-    }
-}
-
-impl ProviderResponse for RadosGWResponse {
-    fn status(&self) -> u16 {
-        match &self.error {
-            None => 200,
-            Some(err) => match err.downcast_ref::<SdkError<GetObjectError, HttpResponse>>() {
-                Some(downcast_error) => match downcast_error {
-                    SdkError::ServiceError(err) => match err.err() {
-                        GetObjectError::NoSuchKey(_) => 404,
-                        GetObjectError::InvalidObjectState(_) => 500,
-                        e => {
-                            error!("Unknown GetObjectError {:?}", e);
-                            500
-                        }
-                    },
-                    e => {
-                        error!("Unknown S3 error: {:?} on GetObjectError", e);
-                        500
-                    }
-                },
-                None => {
-                    // Usually, network errors or stuff like that
-                    error!("Failed to downcast to a GetObjectError: {:?}", err);
-                    500
-                }
-            },
-        }
-    }
-
-    fn body(&mut self) -> ProviderResponseStream {
-        match &self.error {
-            None => {
-                let response = self.response.take().expect("We should have a response");
-
-                Box::pin(RadosGWResponseInner::new(response))
-            }
-            Some(_) => Box::pin(futures::stream::empty()),
-        }
-    }
-
-    fn body_chunked(&mut self, chunk_size: usize) -> ProviderResponseStream {
-        match &self.error {
-            None => {
-                let response = self.response.take().expect("We should have a response");
-
-                Box::pin(ProviderResponseStreamChunk::new(
-                    Box::pin(RadosGWResponseInner::new(response)),
-                    chunk_size,
-                ))
-            }
-            Some(_) => Box::pin(futures::stream::empty()),
-        }
-    }
-}
-
-#[async_trait]
-impl Provider for RadosGW {
-    async fn get_buckets(&self) -> anyhow::Result<Vec<String>> {
-        self.list_buckets().await.map(|buckets| {
-            buckets
-                .iter()
-                .map(|b| b.name.clone().expect("Bucket should have a name"))
-                .collect()
-        })
-    }
-    #[instrument(skip(self), level = "debug")]
-    fn list_objects(
-        &self,
-        max_keys: Option<usize>,
-        start_after: Option<String>,
-    ) -> Pin<Box<dyn Stream<Item = anyhow::Result<Vec<ProviderObject>>> + '_>> {
-        Box::pin(futures::stream::unfold(
-            (start_after, 0),
-            move |(start_after, total_keys)| async move {
-                let max_results = max_keys
-                    .map(|max| {
-                        if total_keys + MAX_FETCH_KEYS > max {
-                            max - total_keys
-                        } else {
-                            MAX_FETCH_KEYS
-                        }
-                    })
-                    .unwrap_or(MAX_FETCH_KEYS);
-                event!(
-                    Level::DEBUG,
-                    "Listing objects (bucket={:?}): start_after={:?}, max_results={:?}, total_keys={}",
-                    self.bucket,
-                    start_after,
-                    max_results,
-                    total_keys
-                );
-
-                let objects: anyhow::Result<Vec<ProviderObject>> = self
-                    .list_objects(Some(max_results as _), start_after.clone())
-                    .await
-                    .map(|res| res.iter().map(|object| object.into()).collect());
-
-                event!(
-                    Level::DEBUG,
-                    "Listing objects (bucket={:?}): Got {:?}",
-                    self.bucket,
-                    objects.as_ref().map(|r| format!("len={}", r.len()))
-                );
-
-                match objects {
-                    Ok(objects) => {
-                        if objects.is_empty() {
-                            None
-                        } else {
-                            let last_key = objects.last().unwrap().get_key();
-
-                            let len = objects.len();
-                            Some((Ok(objects), (Some(last_key), total_keys + len)))
-                        }
-                    }
-                    Err(error) => Some((Err(anyhow!(error)), (start_after, total_keys))),
-                }
-            },
-        ))
-    }
-    async fn get_object_metadata(
-        &self,
-        object: &ProviderObject,
-    ) -> anyhow::Result<ProviderObjectMetadata> {
-        let (head_result, acl_result) = tokio::join!(
-            self.head_object_metadata(object),
-            self.get_object_acl(object)
-        );
-
-        let mut metadata: ProviderObjectMetadata = head_result?.into();
-
-        match acl_result {
-            Ok(acl) => {
-                metadata.acl_public = acl_has_public_read(&acl);
-            }
+        {
+            Ok(acl) => acl_has_public_read(&acl),
             Err(error) => {
                 event!(
                     Level::WARN,
                     "Failed to fetch ACL for object {}: {:?}. Defaulting to private ACL.",
-                    object.get_key(),
+                    key,
                     error
                 );
-                metadata.acl_public = false;
+                false
             }
         }
-
-        Ok(metadata)
     }
-    async fn get_object(
+
+    /// Download an object: its metadata (from the GET response headers and its ACL)
+    /// and its body stream. The ACL is fetched concurrently with the object itself.
+    #[instrument(skip(self, object), fields(key = object.get_key()), level = "debug")]
+    pub async fn get_object(
         &self,
         object: &ProviderObject,
-    ) -> anyhow::Result<Box<dyn ProviderResponse>> {
-        let object = self.get_object(object).await;
+    ) -> Result<SourceObject, SdkError<GetObjectError, HttpResponse>> {
+        let key = object.get_key();
+        let get = self
+            .client
+            .get_object()
+            .bucket(self.bucket())
+            .key(key)
+            .send();
+        let (output, acl_public) = tokio::join!(get, self.is_object_public(key));
+        let output: GetObjectOutput = output?;
 
-        let x: Box<dyn ProviderResponse> = Box::new(RadosGWResponse::new(object));
-        Ok(x)
+        let mut metadata = ProviderObjectMetadata::from(&output);
+        metadata.acl_public = acl_public;
+
+        Ok(SourceObject {
+            metadata,
+            body: output.body,
+        })
     }
+}
+
+fn canned_acl(metadata: &ProviderObjectMetadata) -> Option<ObjectCannedAcl> {
+    metadata.acl_public.then_some(ObjectCannedAcl::PublicRead)
+}
+
+fn user_metadata(
+    metadata: &ProviderObjectMetadata,
+) -> Option<std::collections::HashMap<String, String>> {
+    (!metadata.user_metadata.is_empty()).then(|| metadata.user_metadata.clone())
 }
 
 fn acl_has_public_read(acl: &GetObjectAclOutput) -> bool {
@@ -636,16 +475,12 @@ fn acl_has_public_read(acl: &GetObjectAclOutput) -> bool {
         let is_public_group = grant
             .grantee()
             .and_then(|grantee| grantee.uri())
-            .map(|uri| uri == "http://acs.amazonaws.com/groups/global/AllUsers")
-            .unwrap_or(false);
+            .is_some_and(|uri| uri == PUBLIC_READ_GROUP_URI);
 
-        if !is_public_group {
-            return false;
-        }
-
-        matches!(
-            grant.permission(),
-            Some(Permission::Read) | Some(Permission::FullControl)
-        )
+        is_public_group
+            && matches!(
+                grant.permission(),
+                Some(Permission::Read) | Some(Permission::FullControl)
+            )
     })
 }

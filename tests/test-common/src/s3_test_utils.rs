@@ -1,18 +1,17 @@
 //! S3 test utilities for bucket management and operations
 
 use crate::{TestConfig, TestFile};
-use aws_config::BehaviorVersion;
 use aws_credential_types::Credentials;
+use aws_sdk_s3::Client;
 use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::operation::get_object_acl::GetObjectAclOutput;
 use aws_sdk_s3::primitives::ByteStream;
-use aws_sdk_s3::{Client, Config};
 use aws_smithy_types::error::metadata::ProvideErrorMetadata;
 use base64::Engine;
 use std::error::Error;
 use std::path::Path;
 use std::time::Instant;
-use tokio::time::{sleep, Duration};
+use tokio::time::{Duration, sleep};
 
 /// S3 test client wrapper with utilities for testing
 pub struct S3TestClient {
@@ -23,10 +22,7 @@ impl S3TestClient {
     /// Create a new S3 test client for source bucket operations
     pub async fn new_source(config: TestConfig) -> Result<Self, Box<dyn std::error::Error>> {
         // Use the same approach as the main migration tool's RadosGW client
-        use aws_config::{
-            retry::RetryConfig, retry::RetryMode, timeout::TimeoutConfig, BehaviorVersion,
-            SdkConfig,
-        };
+        use aws_config::{BehaviorVersion, SdkConfig, retry::RetryMode, timeout::TimeoutConfig};
         use aws_sdk_s3::config::retry::RetryConfigBuilder;
 
         let creds = Credentials::from_keys(
@@ -55,7 +51,7 @@ impl S3TestClient {
         let sdk_config = sdk_config.build();
         let s3_config = aws_sdk_s3::config::Builder::from(&sdk_config)
             .credentials_provider(creds)
-            .behavior_version(BehaviorVersion::v2023_11_09())
+            .behavior_version(BehaviorVersion::latest())
             .request_checksum_calculation(
                 aws_sdk_s3::config::RequestChecksumCalculation::WhenRequired,
             )
@@ -69,10 +65,7 @@ impl S3TestClient {
     /// Create a new S3 test client for destination bucket operations
     pub async fn new_destination(config: TestConfig) -> Result<Self, Box<dyn std::error::Error>> {
         // Use the same approach as the main migration tool's RadosGW client
-        use aws_config::{
-            retry::RetryConfig, retry::RetryMode, timeout::TimeoutConfig, BehaviorVersion,
-            SdkConfig,
-        };
+        use aws_config::{BehaviorVersion, SdkConfig, retry::RetryMode, timeout::TimeoutConfig};
         use aws_sdk_s3::config::retry::RetryConfigBuilder;
 
         let creds = Credentials::from_keys(
@@ -101,7 +94,7 @@ impl S3TestClient {
         let sdk_config = sdk_config.build();
         let s3_config = aws_sdk_s3::config::Builder::from(&sdk_config)
             .credentials_provider(creds)
-            .behavior_version(BehaviorVersion::v2023_11_09())
+            .behavior_version(BehaviorVersion::latest())
             .request_checksum_calculation(
                 aws_sdk_s3::config::RequestChecksumCalculation::WhenRequired,
             )

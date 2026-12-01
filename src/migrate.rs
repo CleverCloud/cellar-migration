@@ -1,10 +1,10 @@
 use std::{
-    cmp::Ordering,
     collections::VecDeque,
     error,
-    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
+use anyhow::Context as _;
 use aws_sdk_s3::{
     error::SdkError,
     operation::{create_bucket::CreateBucketError, list_objects_v2::ListObjectsV2Error},
@@ -12,25 +12,26 @@ use aws_sdk_s3::{
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use bytesize::ByteSize;
 use futures::StreamExt;
-
-use std::time::Duration;
-use tokio::task::JoinError;
-use tracing::{event, instrument, Level};
+use tokio::sync::mpsc;
+use tracing::{Level, event, instrument};
 
 use crate::{
-    provider::{get_provider, Provider, ProviderConf, ProviderObject, Providers},
+    provider::{ProviderConf, ProviderObject, Providers, get_provider},
     radosgw::{
-        uploader::{ThreadMigrationResult, Uploader},
-        RadosGW,
+        ListingStream, RadosGW,
+        uploader::{delete_destination_object, sync_object},
     },
 };
 
-#[derive(Debug)]
+/// Interval between two progress logs while synchronizing a bucket
+const PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Default)]
 pub struct BucketMigrationStats {
     pub bucket: String,
     pub synchronization_time: Duration,
-    pub synchronization_size: usize,
-    pub delete_size: usize,
+    pub synchronization_size: u64,
+    pub delete_size: u64,
     pub total_files_sync: usize,
     pub total_files_delete: usize,
 }
@@ -41,30 +42,26 @@ pub struct BucketMigrationError {
     pub stats: BucketMigrationStats,
 }
 
-impl error::Error for BucketMigrationError {
-    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
-        None
-    }
-}
+impl error::Error for BucketMigrationError {}
 
 impl std::fmt::Display for BucketMigrationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:#?}", self)
+        write!(
+            f,
+            "{} error(s) while migrating bucket {}",
+            self.errors.len(),
+            self.stats.bucket
+        )
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BucketMigrationConfiguration {
     pub source_bucket: String,
-    pub source_access_key: String,
-    pub source_secret_key: String,
-    pub source_endpoint: Option<String>,
-    pub source_region: Option<String>,
+    pub source: ProviderConf,
     pub source_provider: Providers,
     pub destination_bucket: String,
-    pub destination_access_key: String,
-    pub destination_secret_key: String,
-    pub destination_endpoint: String,
+    pub destination: ProviderConf,
     pub delete_destination_files: bool,
     pub max_keys: usize,
     pub chunk_size: usize,
@@ -72,505 +69,444 @@ pub struct BucketMigrationConfiguration {
     pub dry_run: bool,
 }
 
-pub enum BucketObjectsMigrationResult {
-    DryRun(Vec<ProviderObject>, Vec<ProviderObject>),
-    Executed(Vec<Result<ThreadMigrationResult, JoinError>>),
-}
-
-#[instrument(skip_all, level = "debug")]
-async fn migrate_objects(
-    conf: BucketMigrationConfiguration,
-    src_objects: &[ProviderObject],
-    dst_objects: &[ProviderObject],
-    source_clients: Arc<Mutex<VecDeque<Box<dyn Provider>>>>,
-    radosgw_clients: Arc<Mutex<VecDeque<RadosGW>>>,
-) -> BucketObjectsMigrationResult {
-    let objects_to_migrate: Vec<ProviderObject> = src_objects
-        .iter()
-        .filter_map(|object| {
-            if let Some(found) = dst_objects.iter().find(|d| d.get_key() == object.get_key()) {
-                if object != found {
-                    Some(object.clone())
-                } else {
-                    None
-                }
-            } else {
-                Some(object.clone())
-            }
-        })
-        .collect();
-
-    let objects_to_delete: Vec<ProviderObject> = if conf.delete_destination_files {
-        dst_objects
-            .iter()
-            .filter_map(|object| {
-                if !src_objects
-                    .iter()
-                    .any(|src| src.get_key() == object.get_key())
-                {
-                    Some(object.clone())
-                } else {
-                    None
-                }
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    let objects_to_sync = objects_to_migrate.len() + objects_to_delete.len();
-
-    if !conf.dry_run {
-        if objects_to_sync > 0 {
-            let mut uploader = Uploader::new(
-                source_clients,
-                radosgw_clients,
-                objects_to_migrate,
-                objects_to_delete,
-                conf.sync_threads,
-                conf.chunk_size,
-            );
-            let results = uploader.sync().await;
-            BucketObjectsMigrationResult::Executed(results)
-        } else {
-            BucketObjectsMigrationResult::Executed(Vec::new())
-        }
-    } else {
-        BucketObjectsMigrationResult::DryRun(objects_to_migrate, objects_to_delete)
+impl std::fmt::Debug for BucketMigrationConfiguration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // ProviderConf's Debug implementation redacts the secret keys
+        f.debug_struct("BucketMigrationConfiguration")
+            .field("source_bucket", &self.source_bucket)
+            .field("source", &self.source)
+            .field("source_provider", &self.source_provider)
+            .field("destination_bucket", &self.destination_bucket)
+            .field("destination", &self.destination)
+            .field("delete_destination_files", &self.delete_destination_files)
+            .field("max_keys", &self.max_keys)
+            .field("chunk_size", &self.chunk_size)
+            .field("sync_threads", &self.sync_threads)
+            .field("dry_run", &self.dry_run)
+            .finish()
     }
 }
 
-#[instrument(skip_all, level = "debug")]
+#[derive(Debug)]
+enum Action {
+    Sync(ProviderObject),
+    Delete(ProviderObject),
+}
+
+fn is_no_such_bucket(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<SdkError<ListObjectsV2Error, HttpResponse>>(),
+        Some(SdkError::ServiceError(e)) if matches!(e.err(), ListObjectsV2Error::NoSuchBucket(_))
+    )
+}
+
+/// Walks the destination listing alongside the source listing. Both listings
+/// are sorted by key, so we only need to keep the current destination page in memory.
+struct DestinationCursor<'a> {
+    listing: ListingStream<'a>,
+    buffer: VecDeque<ProviderObject>,
+    exhausted: bool,
+    /// In dry-run mode, the destination bucket may not exist yet: treat it as empty
+    missing_bucket_is_empty: bool,
+}
+
+impl<'a> DestinationCursor<'a> {
+    fn new(listing: ListingStream<'a>, missing_bucket_is_empty: bool) -> Self {
+        DestinationCursor {
+            listing,
+            buffer: VecDeque::new(),
+            exhausted: false,
+            missing_bucket_is_empty,
+        }
+    }
+
+    async fn peek(&mut self) -> anyhow::Result<Option<&ProviderObject>> {
+        while self.buffer.is_empty() && !self.exhausted {
+            match self.listing.next().await {
+                Some(Ok(objects)) => self.buffer.extend(objects),
+                Some(Err(error)) if self.missing_bucket_is_empty && is_no_such_bucket(&error) => {
+                    self.exhausted = true;
+                }
+                Some(Err(error)) => {
+                    return Err(error.context("Failed to list destination objects"));
+                }
+                None => self.exhausted = true,
+            }
+        }
+        Ok(self.buffer.front())
+    }
+
+    /// Pops the next destination object if its key is strictly before `key`
+    async fn pop_if_before(&mut self, key: &str) -> anyhow::Result<Option<ProviderObject>> {
+        match self.peek().await? {
+            Some(object) if object.get_key() < key => Ok(self.buffer.pop_front()),
+            _ => Ok(None),
+        }
+    }
+
+    /// Pops the next destination object if its key is `key`
+    async fn pop_if_equal(&mut self, key: &str) -> anyhow::Result<Option<ProviderObject>> {
+        match self.peek().await? {
+            Some(object) if object.get_key() == key => Ok(self.buffer.pop_front()),
+            _ => Ok(None),
+        }
+    }
+
+    async fn pop(&mut self) -> anyhow::Result<Option<ProviderObject>> {
+        self.peek().await?;
+        Ok(self.buffer.pop_front())
+    }
+}
+
+/// Compute the actions needed to synchronize the destination with the source
+/// and hand them to `emit`. Both listings are walked in a single pass (merge of two sorted lists).
+async fn plan_actions<F>(
+    source_listing: ListingStream<'_>,
+    destination_listing: ListingStream<'_>,
+    delete_destination_files: bool,
+    missing_destination_is_empty: bool,
+    mut emit: F,
+) -> anyhow::Result<()>
+where
+    F: AsyncFnMut(Action) -> anyhow::Result<()>,
+{
+    let mut source_listing = source_listing;
+    let mut destination = DestinationCursor::new(destination_listing, missing_destination_is_empty);
+
+    while let Some(page) = source_listing.next().await {
+        let page = page.context("Failed to list source objects")?;
+        event!(Level::DEBUG, "Got a page of {} source objects", page.len());
+
+        for source_object in page {
+            let key = source_object.get_key();
+            // Destination objects that don't exist on the source
+            while let Some(extra) = destination.pop_if_before(key).await? {
+                if delete_destination_files {
+                    emit(Action::Delete(extra)).await?;
+                }
+            }
+
+            let up_to_date =
+                destination
+                    .pop_if_equal(key)
+                    .await?
+                    .is_some_and(|destination_object| {
+                        source_object.is_synchronized_with(&destination_object)
+                    });
+
+            if !up_to_date {
+                emit(Action::Sync(source_object)).await?;
+            }
+        }
+    }
+
+    if delete_destination_files {
+        while let Some(extra) = destination.pop().await? {
+            emit(Action::Delete(extra)).await?;
+        }
+    }
+
+    Ok(())
+}
+
+#[derive(Default)]
+struct WorkersReport {
+    synced_files: usize,
+    synced_size: u64,
+    deleted_files: usize,
+    deleted_size: u64,
+    sync_errors: Vec<String>,
+    delete_errors: Vec<String>,
+}
+
+/// Executes the actions received on `actions` with at most `threads` concurrent transfers.
+/// Each transfer runs on its own tokio task so they are spread across all CPU cores.
+async fn run_workers(
+    bucket: String,
+    mut actions: mpsc::Receiver<Action>,
+    source: RadosGW,
+    destination: RadosGW,
+    threads: usize,
+    chunk_size: usize,
+) -> WorkersReport {
+    event!(
+        Level::INFO,
+        "Bucket {} | Starting {} sync workers",
+        bucket,
+        threads
+    );
+    let start = Instant::now();
+    let mut last_progress_log = Instant::now();
+
+    let actions = futures::stream::poll_fn(move |cx| actions.poll_recv(cx));
+
+    actions
+        .map(|action| {
+            let source = source.clone();
+            let destination = destination.clone();
+            tokio::spawn(async move {
+                match action {
+                    Action::Sync(object) => {
+                        let result = sync_object(&source, &destination, &object, chunk_size).await;
+                        (true, result)
+                    }
+                    Action::Delete(object) => (
+                        false,
+                        delete_destination_object(&destination, &object).await,
+                    ),
+                }
+            })
+        })
+        .buffer_unordered(threads.max(1))
+        .fold(WorkersReport::default(), |mut report, result| {
+            match result {
+                Ok((true, Ok(size))) => {
+                    report.synced_files += 1;
+                    report.synced_size += size;
+                }
+                Ok((true, Err(error))) => {
+                    event!(
+                        Level::WARN,
+                        "Bucket {} | Failed to sync a file: {:#}",
+                        bucket,
+                        error
+                    );
+                    report
+                        .sync_errors
+                        .push(format!("Error synchronizing file: {error:#}"));
+                }
+                Ok((false, Ok(size))) => {
+                    report.deleted_files += 1;
+                    report.deleted_size += size;
+                }
+                Ok((false, Err(error))) => {
+                    event!(
+                        Level::WARN,
+                        "Bucket {} | Failed to delete a file: {:#}",
+                        bucket,
+                        error
+                    );
+                    report.delete_errors.push(format!(
+                        "Error deleting file on destination bucket: {error:#}"
+                    ));
+                }
+                Err(join_error) => {
+                    event!(
+                        Level::ERROR,
+                        "Bucket {} | A sync task crashed: {}",
+                        bucket,
+                        join_error
+                    );
+                    report
+                        .sync_errors
+                        .push(format!("Sync task crashed: {join_error}"));
+                }
+            }
+
+            if last_progress_log.elapsed() >= PROGRESS_LOG_INTERVAL {
+                last_progress_log = Instant::now();
+                let elapsed = start.elapsed().as_secs_f64().max(1.0);
+                event!(
+                    Level::INFO,
+                    "Bucket {} | Progress: {} objects synchronized ({}, {}/s), {} errors",
+                    bucket,
+                    report.synced_files,
+                    ByteSize(report.synced_size),
+                    ByteSize((report.synced_size as f64 / elapsed) as u64),
+                    report.sync_errors.len() + report.delete_errors.len()
+                );
+            }
+
+            futures::future::ready(report)
+        })
+        .await
+}
+
+#[instrument(skip_all, fields(bucket = %conf.source_bucket), level = "debug")]
 pub async fn migrate_bucket(
     conf: BucketMigrationConfiguration,
 ) -> anyhow::Result<BucketMigrationStats> {
-    let sync_start = std::time::Instant::now();
-    // Pool of source and destination clients
-    let mut source_clients: VecDeque<Box<dyn Provider>> = VecDeque::new();
-    let mut destination_clients: VecDeque<RadosGW> = VecDeque::new();
+    let sync_start = Instant::now();
 
-    let async_conf = conf.clone();
-    let source_provider_conf = ProviderConf::new(
-        conf.source_endpoint,
-        conf.source_region,
-        conf.source_access_key,
-        conf.source_secret_key,
-        Some(conf.source_bucket.clone()),
+    let source = get_provider(
+        &conf.source_provider,
+        conf.source.with_bucket(Some(conf.source_bucket.clone())),
+    );
+    let destination = get_provider(
+        &Providers::Cellar,
+        conf.destination
+            .with_bucket(Some(conf.destination_bucket.clone())),
     );
 
-    let dest_provider_conf = ProviderConf::new(
-        Some(conf.destination_endpoint),
-        None,
-        conf.destination_access_key,
-        conf.destination_secret_key,
-        Some(conf.destination_bucket.clone()),
-    );
+    let mut stats = BucketMigrationStats {
+        bucket: conf.source_bucket.clone(),
+        ..Default::default()
+    };
+    let mut errors: Vec<String> = Vec::new();
 
-    let source_provider = get_provider(&conf.source_provider, source_provider_conf);
-    let dest_provider = get_provider(&Providers::Cellar, dest_provider_conf);
+    let source_listing = source.list_objects(conf.max_keys, None, None);
+    let destination_listing = destination.list_objects(conf.max_keys, None, None);
 
-    let mut source_objects_stream = source_provider.list_objects(None, None);
-    let mut dest_listing = dest_provider.list_objects(None, None);
-
-    let base_source_provider_conf = ProviderConf::new(
-        async_conf.clone().source_endpoint,
-        async_conf.clone().source_region,
-        async_conf.clone().source_access_key,
-        async_conf.clone().source_secret_key,
-        Some(async_conf.clone().source_bucket.clone()),
-    );
-    let base_source_provider = get_provider(&conf.source_provider, base_source_provider_conf);
-
-    let base_radosgw_client = RadosGW::new(
-        Some(async_conf.clone().destination_endpoint),
-        None,
-        async_conf.clone().destination_access_key,
-        async_conf.clone().destination_secret_key,
-        Some(async_conf.clone().destination_bucket),
-    );
-
-    // Create as much destination clients as we have threads
-    for _ in 0..async_conf.sync_threads {
-        source_clients.push_back(base_source_provider.clone());
-        destination_clients.push_back(base_radosgw_client.clone());
-    }
-
-    let source_clients = Arc::new(Mutex::new(source_clients));
-    let destination_clients = Arc::new(Mutex::new(destination_clients));
-
-    // Instead of listing all the files from each side and diff, fetch from both sides some files.
-    // From each fetch, check that the last source file is lesser than our last destination file
-    // If it is, we can start syncing the diff between the two
-    // If it is not, we keep fetching destination files until it is
-    // If we run out of destination files, it means we need to sync
-    async {
-        let mut sync_errors: Vec<anyhow::Error> = Vec::new();
-        let mut delete_errors: Vec<anyhow::Error> = Vec::new();
-        let mut total_synced_size: usize = 0;
-        let mut total_deleted_size: usize = 0;
-        let mut total_files_sync: usize = 0;
-        let mut total_files_delete: usize = 0;
-        let mut no_more_dst_objects = false;
-        let mut dst_objects: Vec<ProviderObject> = Vec::new();
-
-        while let Some(src_next) = source_objects_stream.next().await {
-            if let Err(err) = src_next {
-                event!(Level::ERROR, "Failed to fetch source objects: {:?}", err);
-                anyhow::bail!(err);
-            }
-
-            let src_objects = src_next.ok().unwrap();
-
-            event!(
-                Level::DEBUG,
-                "Migrate: Got source source_objects(len={}). delete_errors={}, total_synced_size={}, total_deleted_size={}, total_files_sync={}, total_files_delete={}, no_more_dst_objects={}, dst_objects={}",
-                src_objects.len(),
-                delete_errors.len(),
-                total_synced_size,
-                total_deleted_size,
-                total_files_sync,
-                total_files_delete,
-                no_more_dst_objects,
-                dst_objects.len()
-            );
-            event!(Level::TRACE, "Migrate: delete_errors: {:#?}", delete_errors);
-            event!(Level::TRACE, "Migrate: source objects: {:#?}", src_objects);
-            event!(Level::TRACE, "Migrate: dst_objects: {:#?}", dst_objects);
-
-            if let Some(last_src) = src_objects.last() {
-                let mut fetch_dst_objects = false;
-                'inner: loop {
-                    if no_more_dst_objects {
-                        break;
-                    }
-
-                    if let Some(last_dst) = dst_objects.last() {
-                        let order = last_src.get_key().cmp(&last_dst.get_key());
+    if conf.dry_run {
+        let mut last_status_log = Instant::now();
+        let plan = plan_actions(
+            source_listing,
+            destination_listing,
+            conf.delete_destination_files,
+            true,
+            async |action| {
+                match action {
+                    Action::Sync(object) => {
+                        stats.total_files_sync += 1;
+                        stats.synchronization_size += object.get_size();
                         event!(
-                            Level::DEBUG,
-                            "Last src object: {}, last dst object: {}. Ordering={:?}",
-                            last_src.get_key(),
-                            last_dst.get_key(),
-                            order
+                            Level::INFO,
+                            "Object to sync : {}/{} - {}",
+                            conf.source_bucket,
+                            object.get_key(),
+                            ByteSize(object.get_size())
                         );
-                        match order {
-                            // We have fetched more destination objects than source objects
-                            // So let's sync
-                            Ordering::Equal | Ordering::Less => {
-                                break 'inner;
-                            }
-                            // We haven't yet fetch enough objects on the dest side, continue
-                            Ordering::Greater => {
-                                fetch_dst_objects = true;
-                            },
-                        }
-                    } else if !no_more_dst_objects {
-                        fetch_dst_objects = true;
                     }
-
-                    if fetch_dst_objects {
-                        match dest_listing.next().await {
-                            Some(Ok(objects)) => {
-                                fetch_dst_objects = false;
-                                dst_objects.extend(objects)
-                            },
-                            Some(Err(error)) => {
-                                match error.downcast::<SdkError<ListObjectsV2Error,HttpResponse>>() {
-                                    Ok(downcast_error) => match downcast_error.into_service_error() {
-                                        ListObjectsV2Error::NoSuchBucket(bucket) => {
-                                            if conf.dry_run {
-                                                // This may be normal since the bucket may not exist yet
-                                                // treat it as empty
-                                                no_more_dst_objects = true;
-                                            } else {
-                                                unreachable!("We started migrating objects but dest bucket {} does not exist", bucket);
-                                            }
-                                        },
-                                        error => {
-                                            event!(
-                                                Level::ERROR,
-                                                "Failed to fetch dest objects: {:?}",
-                                                error
-                                            );
-                                            anyhow::bail!(error);
-                                        }
-                                    },
-                                    Err(error) => {
-                                        event!(
-                                            Level::ERROR,
-                                            "Failed to fetch dest objects and downcast the error: {:?}",
-                                            error
-                                        );
-                                        anyhow::bail!(error);
-                                    }
-                                }
-                            }
-                            None => {
-                                no_more_dst_objects = true;
-                            }
-                        };
-                        continue;
+                    Action::Delete(object) => {
+                        stats.total_files_delete += 1;
+                        stats.delete_size += object.get_size();
+                        event!(
+                            Level::INFO,
+                            "To delete on destination bucket: {}/{} - {}",
+                            conf.destination_bucket,
+                            object.get_key(),
+                            ByteSize(object.get_size())
+                        );
                     }
                 }
 
-                event!(Level::DEBUG, "Source objects: {}", src_objects.len());
-                event!(Level::DEBUG, "Destination objects: {}", dst_objects.len());
+                if last_status_log.elapsed() >= PROGRESS_LOG_INTERVAL {
+                    last_status_log = Instant::now();
+                    event!(
+                        Level::INFO,
+                        "Current sync status: {} objects to sync for a total size of {}",
+                        stats.total_files_sync,
+                        ByteSize(stats.synchronization_size)
+                    );
+                }
+                Ok(())
+            },
+        )
+        .await;
 
-                let migration_result =
-                    migrate_objects(async_conf.clone(), &src_objects, &dst_objects, source_clients.clone(), destination_clients.clone()).await;
+        if let Err(error) = plan {
+            errors.push(format!("{error:#}"));
+        }
+    } else {
+        let (sender, receiver) = mpsc::channel(conf.sync_threads.max(1) * 4);
+        let workers = tokio::spawn(run_workers(
+            conf.source_bucket.clone(),
+            receiver,
+            source.clone(),
+            destination.clone(),
+            conf.sync_threads,
+            conf.chunk_size,
+        ));
 
-                match migration_result {
-                    BucketObjectsMigrationResult::DryRun(to_migrate, to_delete) => {
-                        total_files_sync += to_migrate.len();
+        let plan = plan_actions(
+            source_listing,
+            destination_listing,
+            conf.delete_destination_files,
+            false,
+            async |action| {
+                sender
+                    .send(action)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("Sync workers stopped unexpectedly"))
+            },
+        )
+        .await;
+        drop(sender);
 
-                        to_migrate.iter().for_each(|object| {
-                            total_synced_size += object.get_size() as usize;
-                            event!(
-                                Level::INFO,
-                                "Object to sync : {}/{} - {}",
-                                async_conf.source_bucket,
-                                object.get_key(),
-                                ByteSize(object.get_size())
-                            );
-
-                        });
-
-                        event!(Level::INFO,
-                            "Current sync status: {} objects to sync for a total size of {}",
-                            total_files_sync,
-                            ByteSize(total_synced_size as u64)
-                        );
-
-                        if async_conf.delete_destination_files {
-                            total_files_delete += to_delete.len();
-                            to_delete.iter().for_each(|object| {
-                                event!(
-                                    Level::INFO,
-                                    "To delete on destination bucket: {}/{} - {}",
-                                    async_conf.destination_bucket,
-                                    object.get_key(),
-                                    ByteSize(object.get_size())
-                                )
-                            });
-
-                            event!(Level::INFO,
-                                "Current delete status: {} objects to delete for a total size of {}",
-                                total_files_delete,
-                                ByteSize(total_deleted_size as u64)
-                            );
-                        }
-                    }
-                    BucketObjectsMigrationResult::Executed(mut results) => {
-                        while let Some(result) = results.pop() {
-                            let mut result = result.unwrap();
-                            total_files_sync += result.sync_results.len();
-                            total_files_delete += result.delete_results.len();
-
-                            event!(Level::TRACE, "Synced results: {:#?}", result.sync_results);
-                            event!(Level::TRACE, "Deleted results: {:#?}", result.delete_results);
-
-                            while let Some(res) = result.sync_results.pop() {
-                                match res {
-                                    Ok(size) => total_synced_size += size,
-                                    Err(err) => {
-                                        event!(Level::WARN, "Failed to sync a file: {:?}", err);
-                                        sync_errors.push(anyhow::anyhow!(err));
-                                    }
-                                };
-                            }
-
-                            event!(Level::INFO,
-                                "Current sync status: {} synced objects for a total size of {}",
-                                total_files_sync,
-                                ByteSize(total_synced_size as u64)
-                            );
-
-                            if conf.delete_destination_files {
-                                while let Some(res) = result.delete_results.pop() {
-                                    match res {
-                                        Ok(size) => total_deleted_size += size,
-                                        Err(err) => {
-                                            event!(Level::WARN, "Failed to delete a file: {:?}", err);
-                                            delete_errors.push(anyhow::anyhow!(err));
-                                        }
-                                    };
-                                }
-
-                                event!(Level::INFO,
-                                    "Current delete status: {} deleted objects for a total size of {}",
-                                    total_files_delete,
-                                    ByteSize(total_deleted_size as u64)
-                                );
-                            }
-                        }
-                    }
-                };
-
-                // Cleanup old dst objets already migrated
-                dst_objects.retain(|object| {
-                    !matches!(object.get_key().cmp(&last_src.get_key()), Ordering::Equal | Ordering::Less)
-                });
-            } else {
-                // We don't have any more src objects to sync
-                unreachable!("We don't have any more src objects to sync");
+        // Even if the listing failed, let the already queued transfers finish
+        match workers.await {
+            Ok(report) => {
+                stats.total_files_sync = report.synced_files;
+                stats.synchronization_size = report.synced_size;
+                stats.total_files_delete = report.deleted_files;
+                stats.delete_size = report.deleted_size;
+                errors.extend(report.sync_errors);
+                errors.extend(report.delete_errors);
             }
+            Err(error) => errors.push(format!("Sync workers crashed: {error}")),
         }
 
-        if !conf.dry_run {
-            if total_files_sync > 0 {
-                let sync_errors = sync_errors
-                    .iter()
-                    .map(|error| {
-                        format!(
-                            "{} | Error synchronizing file: {:?}",
-                            conf.source_bucket, error
-                        )
-                    })
-                    .collect::<Vec<String>>();
+        if let Err(error) = plan {
+            errors.push(format!("{error:#}"));
+        }
 
-                let delete_errors = delete_errors
-                    .iter()
-                    .map(|error| {
-                        format!(
-                            "{} | Error deleting file on destination bucket: {:?}",
-                            conf.source_bucket, error
-                        )
-                    })
-                    .collect::<Vec<String>>();
-
-                let results_errors = [&sync_errors[..], &delete_errors[..]].concat();
-
-                if !results_errors.is_empty() {
-                    let stats = BucketMigrationStats {
-                        bucket: conf.source_bucket.clone(),
-                        synchronization_time: sync_start.elapsed(),
-                        synchronization_size: total_synced_size,
-                        delete_size: total_deleted_size,
-                        total_files_sync,
-                        total_files_delete,
-                    };
-
-                    Err(anyhow::Error::new(BucketMigrationError {
-                        errors: results_errors,
-                        stats,
-                    }))
-                } else {
-                    Ok(BucketMigrationStats {
-                        bucket: conf.source_bucket.clone(),
-                        synchronization_time: sync_start.elapsed(),
-                        synchronization_size: total_synced_size,
-                        delete_size: total_deleted_size,
-                        total_files_sync,
-                        total_files_delete,
-                    })
-                }
-            } else {
-                event!(
-                    Level::WARN,
-                    "{} | No files to synchronize",
-                    conf.source_bucket
-                );
-                Ok(BucketMigrationStats {
-                    bucket: conf.source_bucket.clone(),
-                    synchronization_time: sync_start.elapsed(),
-                    synchronization_size: 0,
-                    delete_size: total_deleted_size,
-                    total_files_sync,
-                    total_files_delete,
-                })
-            }
-        } else {
-            Ok(BucketMigrationStats {
-                bucket: conf.source_bucket.clone(),
-                synchronization_time: sync_start.elapsed(),
-                synchronization_size: total_synced_size,
-                delete_size: total_deleted_size,
-                total_files_sync,
-                total_files_delete,
-            })
+        if stats.total_files_sync == 0 && errors.is_empty() {
+            event!(
+                Level::INFO,
+                "{} | No files to synchronize",
+                conf.source_bucket
+            );
         }
     }
-    .await
+
+    stats.synchronization_time = sync_start.elapsed();
+    event!(
+        Level::INFO,
+        "Bucket {} | {} {} objects ({}) in {:?}",
+        conf.source_bucket,
+        if conf.dry_run {
+            "Would synchronize"
+        } else {
+            "Synchronized"
+        },
+        stats.total_files_sync,
+        ByteSize(stats.synchronization_size),
+        stats.synchronization_time
+    );
+
+    if errors.is_empty() {
+        Ok(stats)
+    } else {
+        Err(anyhow::Error::new(BucketMigrationError { errors, stats }))
+    }
 }
 
-#[instrument(skip(destination_access_key, destination_secret_key), level = "debug")]
+/// Make sure all the destination buckets exist, creating them if needed.
+/// In dry-run mode, only check that they could be created.
+#[instrument(skip(destination), level = "debug")]
 pub async fn create_destination_buckets(
-    destination_endpoint: String,
-    destination_access_key: String,
-    destination_secret_key: String,
-    destination_bucket: Option<String>,
-    destination_bucket_prefix: String,
-    buckets: &[String],
+    destination: &RadosGW,
+    destination_buckets: &[String],
     dry_run: bool,
 ) -> anyhow::Result<()> {
-    let client = RadosGW::new(
-        Some(destination_endpoint.clone()),
-        None,
-        destination_access_key.clone(),
-        destination_secret_key.clone(),
-        None,
-    );
-    let missing_buckets = {
-        let radosgw_buckets = client.list_buckets().await?;
+    let existing_buckets = destination
+        .get_buckets()
+        .await
+        .context("Failed to list the buckets of the destination add-on")?;
 
-        buckets
-            .iter()
-            .filter(|source_bucket| {
-                let source_bucket_name =
-                    format!("{}{}", destination_bucket_prefix, **source_bucket);
-
-                !radosgw_buckets.iter().any(|radosgw_bucket| -> bool {
-                    let radosgw_bucket_name = radosgw_bucket
-                        .name
-                        .as_ref()
-                        .expect("RadosGW bucket should have a name");
-
-                    source_bucket_name == *radosgw_bucket_name
-                })
-            })
-            .collect::<Vec<&String>>()
-    };
+    let missing_buckets = destination_buckets
+        .iter()
+        .filter(|bucket| !existing_buckets.contains(bucket));
 
     for bucket in missing_buckets {
-        let destination_bucket = if let Some(destination_bucket) = &destination_bucket {
-            format!("{}{}", destination_bucket_prefix, destination_bucket)
-        } else {
-            format!("{}{}", destination_bucket_prefix, bucket)
-        };
-
         if dry_run {
-            // To know if the bucket already exists on another add-on, we can try to list its files. If it's not created, we will receive a NoSuchBucket error
-            // If it is, we will receive another error
-            let client_dry_run = get_provider(
-                &Providers::Cellar,
-                ProviderConf {
-                    endpoint: Some(destination_endpoint.clone()),
-                    region: None,
-                    access_key: destination_access_key.clone(),
-                    secret_key: destination_secret_key.clone(),
-                    bucket: Some(destination_bucket.clone()),
-                },
-            );
-
-            match client_dry_run.list_objects(Some(1), None).next().await {
+            // To know if the bucket already exists on another add-on, we can try to list its files.
+            // If it's not created, we will receive a NoSuchBucket error. If it is, we will receive another error
+            let client = destination.with_bucket(bucket.clone());
+            match client.list_objects(1, Some(1), None).next().await {
                 Some(Ok(_)) | None => {}
-                Some(Err(error)) => {
-                    match error.downcast::<SdkError<ListObjectsV2Error, HttpResponse>>() {
-                        Ok(downcast_error) => match downcast_error.into_service_error() {
-                            ListObjectsV2Error::NoSuchBucket(_) => {
-                                event!(Level::INFO, "DRY-RUN | Bucket {} is missing on the destination add-on. In non dry-run mode, I would create it.", destination_bucket);
-                            }
-                            e => {
-                                bucket_already_created(&destination_bucket);
-                                return Err(anyhow::Error::from(e));
-                            }
-                        },
-                        Err(downcast) => {
-                            panic!("Failed to downcast error to a RusotoError: {:?}", downcast)
-                        }
-                    }
+                Some(Err(error)) if is_no_such_bucket(&error) => {
+                    event!(
+                        Level::INFO,
+                        "DRY-RUN | Bucket {} is missing on the destination add-on. In non dry-run mode, I would create it.",
+                        bucket
+                    );
                 }
-            };
+                Some(Err(error)) => {
+                    bucket_already_created(bucket);
+                    return Err(error);
+                }
+            }
         } else {
             event!(
                 Level::INFO,
@@ -578,24 +514,14 @@ pub async fn create_destination_buckets(
                 bucket
             );
 
-            match client.create_bucket(destination_bucket.clone()).await {
-                Ok(_) => {
-                    event!(
-                        Level::INFO,
-                        "Bucket {} | Bucket created",
-                        destination_bucket
-                    )
-                }
+            match destination.create_bucket(bucket).await {
+                Ok(_) => event!(Level::INFO, "Bucket {} | Bucket created", bucket),
                 Err(error) => match error.into_service_error() {
                     CreateBucketError::BucketAlreadyOwnedByYou(_) => {
-                        event!(
-                            Level::INFO,
-                            "Bucket {} | Bucket created",
-                            destination_bucket
-                        )
+                        event!(Level::INFO, "Bucket {} | Bucket already exists", bucket)
                     }
                     e => {
-                        bucket_already_created(&destination_bucket);
+                        bucket_already_created(bucket);
                         return Err(anyhow::Error::from(e));
                     }
                 },
@@ -607,6 +533,99 @@ pub async fn create_destination_buckets(
 }
 
 fn bucket_already_created(bucket: &str) {
-    event!(Level::ERROR, "Bucket {} | Bucket can't be created because it probably has been created in another Cellar add-on, maybe by another user.", bucket);
-    event!(Level::ERROR, "Please refer to https://github.com/CleverCloud/cellar-migration/#my-bucket-already-exists-on-the-destination-cluster to find a workaround");
+    event!(
+        Level::ERROR,
+        "Bucket {} | Bucket can't be created because it probably has been created in another Cellar add-on, maybe by another user.",
+        bucket
+    );
+    event!(
+        Level::ERROR,
+        "Please refer to https://github.com/CleverCloud/cellar-migration/#my-bucket-already-exists-on-the-destination-cluster to find a workaround"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::DateTime;
+
+    fn object(key: &str, etag: &str) -> ProviderObject {
+        ProviderObject::new(key, DateTime::from_timestamp(1000, 0).unwrap(), etag, 1)
+    }
+
+    fn listing(pages: Vec<Vec<ProviderObject>>) -> ListingStream<'static> {
+        Box::pin(futures::stream::iter(pages.into_iter().map(Ok)))
+    }
+
+    async fn plan(
+        source: Vec<Vec<ProviderObject>>,
+        destination: Vec<Vec<ProviderObject>>,
+        delete: bool,
+    ) -> Vec<String> {
+        let mut actions = Vec::new();
+        plan_actions(
+            listing(source),
+            listing(destination),
+            delete,
+            false,
+            async |action| {
+                actions.push(match action {
+                    Action::Sync(o) => format!("sync {}", o.get_key()),
+                    Action::Delete(o) => format!("delete {}", o.get_key()),
+                });
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        actions
+    }
+
+    #[tokio::test]
+    async fn plan_with_empty_destination() {
+        let actions = plan(
+            vec![
+                vec![object("a", "1"), object("b", "1")],
+                vec![object("c", "1")],
+            ],
+            vec![],
+            true,
+        )
+        .await;
+        assert_eq!(actions, vec!["sync a", "sync b", "sync c"]);
+    }
+
+    #[tokio::test]
+    async fn plan_merges_pages_of_different_sizes() {
+        let actions = plan(
+            vec![
+                vec![object("a", "1"), object("b", "1")],
+                vec![object("d", "1"), object("e", "1"), object("g", "1")],
+            ],
+            vec![
+                vec![object("a", "1")],
+                vec![object("b", "2"), object("c", "1"), object("d", "1")],
+                vec![object("f", "1"), object("g", "1"), object("h", "1")],
+            ],
+            false,
+        )
+        .await;
+        assert_eq!(actions, vec!["sync b", "sync e"]);
+    }
+
+    #[tokio::test]
+    async fn plan_deletes_extra_destination_objects() {
+        let actions = plan(
+            vec![vec![object("b", "1"), object("d", "1")]],
+            vec![vec![
+                object("a", "1"),
+                object("b", "1"),
+                object("c", "1"),
+                object("e", "1"),
+            ]],
+            true,
+        )
+        .await;
+        assert_eq!(actions, vec!["delete a", "delete c", "sync d", "delete e"]);
+    }
 }

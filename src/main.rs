@@ -2,69 +2,71 @@ mod migrate;
 mod provider;
 mod radosgw;
 
+use std::process::ExitCode;
+
 use bytesize::ByteSize;
-use clap::{value_parser, ArgAction};
-use clap::{Arg, ArgMatches, Command};
-use migrate::BucketMigrationConfiguration;
-use tracing::event;
-use tracing::instrument;
-use tracing::Level;
-use tracing_subscriber::fmt::format::FmtSpan;
+use clap::{Arg, ArgAction, ArgMatches, Command, builder::RangedU64ValueParser};
+use tracing::{Level, event, instrument};
 use tracing_subscriber::EnvFilter;
 use url::Url;
 
-use crate::migrate::{BucketMigrationError, BucketMigrationStats};
-use crate::provider::ProviderConf;
-use crate::provider::{get_provider, Providers};
+use crate::migrate::{BucketMigrationConfiguration, BucketMigrationError, BucketMigrationStats};
+use crate::provider::{ProviderConf, Providers, get_provider};
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            std::env::var(EnvFilter::DEFAULT_ENV)
-                .map(|_| EnvFilter::from_default_env())
-                .unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .with_span_events(FmtSpan::CLOSE | FmtSpan::NEW)
-        .with_test_writer()
-        .try_init();
+const DEFAULT_DESTINATION_ENDPOINT: &str = "https://cellar-c2.services.clever-cloud.com";
+/// S3 limits: parts must be at least 5MB (except the last one)
+const MIN_MULTIPART_CHUNK_SIZE_MB: usize = 5;
 
-    let clap = clap::command!()
+fn cli() -> Command {
+    clap::command!()
         .arg_required_else_help(true)
         .subcommand(
             Command::new("migrate")
             .about("Migrate a bucket to a Cellar cluster. By default, it will dry run unless --execute is passed")
-            .arg(Arg::new("source-bucket").long("source-bucket").help("Source bucket from which files will be copied. If omitted, all buckets of the add-on will be synchronized"))
-            .arg(Arg::new("source-access-key").long("source-access-key").help("Source bucket Cellar access key").required(true))
-            .arg(Arg::new("source-secret-key").long("source-secret-key").help("Source bucket Cellar secret key").required(true))
-            .arg(Arg::new("source-endpoint").long("source-endpoint").help("Source endpoint of the S3 Bucket").value_parser(value_parser!(Url)))
-            .arg(Arg::new("source-provider").long("source-provider").help("Provider for source bucket (aws-s3 or cellar)").required(true))
-            .arg(Arg::new("source-region").long("source-region").help("Region of the source bucket (eu-west-1,..)"))
-            .arg(Arg::new("destination-bucket").long("destination-bucket").help("Destination bucket to which the files will be copied. If omitted, the bucket will be created if it doesn't exist"))
-            .arg(Arg::new("destination-bucket-prefix").long("destination-bucket-prefix").help("Prefix to apply to the destination bucket name"))
-            .arg(Arg::new("destination-access-key").long("destination-access-key").help("Destination bucket Cellar access key").required(true))
-            .arg(Arg::new("destination-secret-key").long("destination-secret-key").help("Destination bucket Cellar secret key").required(true))
-            .arg(Arg::new("destination-endpoint").long("destination-endpoint").help("Destination endpoint of the Cellar cluster. Defaults to Paris Cellar cluster")
-                .required(false).default_value("https://cellar-c2.services.clever-cloud.com").value_parser(value_parser!(Url))
+            .after_help("Every option can also be given through the environment variable shown in brackets.")
+            .arg(Arg::new("source-bucket").long("source-bucket").env("MIGRATION_SOURCE_BUCKET")
+                .help("Source bucket from which files will be copied. If omitted, all buckets of the add-on will be synchronized"))
+            .arg(Arg::new("source-access-key").long("source-access-key").env("MIGRATION_SOURCE_ACCESS_KEY")
+                .help("Source bucket access key").required(true))
+            .arg(Arg::new("source-secret-key").long("source-secret-key").env("MIGRATION_SOURCE_SECRET_KEY").hide_env_values(true)
+                .help("Source bucket secret key").required(true))
+            .arg(Arg::new("source-endpoint").long("source-endpoint").env("MIGRATION_SOURCE_ENDPOINT")
+                .help("Source endpoint of the S3 Bucket").value_parser(parse_endpoint))
+            .arg(Arg::new("source-provider").long("source-provider").env("MIGRATION_SOURCE_PROVIDER")
+                .help("Provider for source bucket").required(true).value_parser(["aws-s3", "cellar"]))
+            .arg(Arg::new("source-region").long("source-region").env("MIGRATION_SOURCE_REGION")
+                .help("Region of the source bucket (eu-west-1,..)"))
+            .arg(Arg::new("destination-bucket").long("destination-bucket").env("MIGRATION_DESTINATION_BUCKET")
+                .help("Destination bucket to which the files will be copied. If omitted, the source bucket name is used. The bucket is created if it doesn't exist"))
+            .arg(Arg::new("destination-bucket-prefix").long("destination-bucket-prefix").env("MIGRATION_DESTINATION_BUCKET_PREFIX")
+                .help("Prefix to apply to the destination bucket name"))
+            .arg(Arg::new("destination-access-key").long("destination-access-key").env("MIGRATION_DESTINATION_ACCESS_KEY")
+                .help("Destination bucket Cellar access key").required(true))
+            .arg(Arg::new("destination-secret-key").long("destination-secret-key").env("MIGRATION_DESTINATION_SECRET_KEY").hide_env_values(true)
+                .help("Destination bucket Cellar secret key").required(true))
+            .arg(Arg::new("destination-endpoint").long("destination-endpoint").env("MIGRATION_DESTINATION_ENDPOINT")
+                .help("Destination endpoint of the Cellar cluster. Defaults to Paris Cellar cluster")
+                .required(false).default_value(DEFAULT_DESTINATION_ENDPOINT).value_parser(parse_endpoint)
             )
             .arg(
-                Arg::new("threads").long("threads").short('t').help("Number of threads used to synchronize this bucket")
-                .required(false).value_parser(value_parser!(usize))
+                Arg::new("threads").long("threads").short('t').env("MIGRATION_THREADS")
+                .help("Number of objects synchronized in parallel. Defaults to the number of CPUs")
+                .required(false).value_parser(RangedU64ValueParser::<usize>::new().range(1..))
             )
             .arg(
-                Arg::new("multipart-chunk-size-mb").long("multipart-chunk-size-mb")
+                Arg::new("multipart-chunk-size-mb").long("multipart-chunk-size-mb").env("MIGRATION_MULTIPART_CHUNK_SIZE_MB")
                 .help("Size of each chunk of multipart upload in Megabytes. Files bigger than this size are automatically uploaded using multipart upload")
-                .required(false).value_parser(value_parser!(usize)).default_value("100")
+                .required(false).value_parser(RangedU64ValueParser::<usize>::new().range(MIN_MULTIPART_CHUNK_SIZE_MB as u64..)).default_value("100")
             )
             .arg(
-                Arg::new("execute").long("execute").short('e')
+                Arg::new("execute").long("execute").short('e').env("MIGRATION_EXECUTE")
                 .help("Execute the synchronization. THIS COMMAND WILL MAKE PRODUCTION CHANGES TO THE DESTINATION BUCKET.")
                 .action(ArgAction::SetTrue)
             )
             .arg(
-                Arg::new("max-keys").long("max-keys").short('m')
-                .help("Define the maximum number of object keys to list when listing the bucket. Lowering this might help listing huge buckets")
-                .required(false).value_parser(value_parser!(usize)).default_value("1000")
+                Arg::new("max-keys").long("max-keys").short('m').env("MIGRATION_MAX_KEYS")
+                .help("Define the maximum number of object keys to list per request when listing the bucket (1-1000). Lowering this might help listing huge buckets")
+                .required(false).value_parser(RangedU64ValueParser::<usize>::new().range(1..=1000)).default_value("1000")
             )
             /* .arg(
                 Arg::new("delete").long("delete").short('d')
@@ -72,155 +74,183 @@ async fn main() -> anyhow::Result<()> {
                 .action(ArgAction::SetTrue)
             )*/
         )
-        .get_matches();
+}
 
-    match clap.subcommand() {
+/// Endpoints are kept as given (without the trailing slash `Url` would add)
+fn parse_endpoint(value: &str) -> Result<String, String> {
+    let url = Url::parse(value).map_err(|e| format!("invalid URL: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("the endpoint must start with http:// or https://".to_string());
+    }
+    Ok(value.trim_end_matches('/').to_string())
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        // No color codes when logs are collected (e.g. on Clever Cloud)
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
+        .try_init();
+
+    let matches = cli().get_matches();
+
+    let result = match matches.subcommand() {
         Some(("migrate", migrate_matches)) => migrate_command(migrate_matches).await,
         e => unreachable!("Failed to parse subcommand: {:#?}", e),
+    };
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            event!(Level::ERROR, "{:#}", error);
+            ExitCode::FAILURE
+        }
     }
+}
+
+fn get_string(params: &ArgMatches, name: &str) -> Option<String> {
+    params.get_one::<String>(name).cloned()
 }
 
 #[instrument(skip_all, level = "debug")]
 async fn migrate_command(params: &ArgMatches) -> anyhow::Result<()> {
-    let dry_run = params.get_one::<bool>("execute") == Some(&false);
+    let dry_run = !params.get_flag("execute");
 
     if dry_run {
-        event!(Level::WARN, "Running in dry run mode. No changes will be made. If you want to synchronize for real, use --execute");
+        event!(
+            Level::WARN,
+            "Running in dry run mode. No changes will be made. If you want to synchronize for real, use --execute"
+        );
     }
 
-    unsafe { increase_limits() }?;
+    #[cfg(unix)]
+    if let Err(error) = increase_limits() {
+        event!(Level::WARN, "{:#}", error);
+    }
 
-    let sync_threads: usize = *params
+    let sync_threads: usize = params
         .get_one::<usize>("threads")
-        .unwrap_or(&num_cpus::get());
+        .copied()
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(1)
+        });
     let multipart_upload_chunk_size: usize = params
         .get_one::<usize>("multipart-chunk-size-mb")
-        .expect("Multipart chunk size should be a usize")
+        .expect("multipart-chunk-size-mb has a default value")
         * 1024
         * 1024;
     let max_keys: usize = *params
         .get_one("max-keys")
-        .expect("max-keys should be a usize");
+        .expect("max-keys has a default value");
 
-    //let delete_destination_files = params.get_one::<bool>("delete") == Some(&true);
+    //let delete_destination_files = params.get_flag("delete");
     let delete_destination_files = false;
 
-    let source_bucket: Option<String> = params
-        .get_one("source-bucket")
-        .map(|s: &String| s.to_owned());
-    let source_access_key: String = params
-        .get_one::<String>("source-access-key")
-        .unwrap()
-        .to_string();
-    let source_secret_key: String = params
-        .get_one::<String>("source-secret-key")
-        .unwrap()
-        .to_string();
-    let source_endpoint = params.get_one::<Url>("source-endpoint").map(Url::to_string);
-    let source_region = params
-        .get_one::<String>("source-region")
-        .map(|s| s.to_owned());
+    let source_bucket = get_string(params, "source-bucket");
+    let source_endpoint = get_string(params, "source-endpoint");
+    let source_region = get_string(params, "source-region");
+    let source_provider = Providers::try_from(
+        params
+            .get_one::<String>("source-provider")
+            .expect("source-provider is required")
+            .as_str(),
+    )
+    .map_err(anyhow::Error::msg)?;
 
-    let source_provider = params
-        .get_one::<String>("source-provider")
-        .ok_or("Missing source provider".to_string())
-        .and_then(|s| Providers::try_from(s.as_str()))
-        .unwrap();
-
-    let destination_bucket = params
-        .get_one::<String>("destination-bucket")
-        .map(|s| s.as_str().to_string());
+    let destination_bucket = get_string(params, "destination-bucket");
     let destination_bucket_prefix = params
         .get_one::<String>("destination-bucket-prefix")
-        .map(|b| format!("{}-", b))
+        .map(|b| format!("{b}-"))
         .unwrap_or_default();
-    let destination_access_key = params
-        .get_one::<String>("destination-access-key")
-        .unwrap()
-        .to_string();
-    let destination_secret_key = params
-        .get_one::<String>("destination-secret-key")
-        .unwrap()
-        .to_string();
-    let destination_endpoint = params
-        .get_one::<Url>("destination-endpoint")
-        .map(Url::to_string)
-        .unwrap()
-        .to_string();
+    let destination_endpoint =
+        get_string(params, "destination-endpoint").expect("destination-endpoint has a default");
 
     if source_bucket.is_none() && destination_bucket.is_some() {
-        event!(Level::ERROR, "You can't give a destination bucket without a source bucket. Please specify the --source-bucket option");
-        std::process::exit(1);
+        anyhow::bail!(
+            "You can't give a destination bucket without a source bucket. Please specify the --source-bucket option"
+        );
     }
 
-    match (&source_endpoint, &source_region) {
-        (None, None) => {
-            event!(
-                Level::ERROR,
-                "You have to define either --source-endpoint or --source-region"
-            );
-            std::process::exit(1);
+    match (&source_provider, &source_endpoint, &source_region) {
+        (_, None, None) => {
+            anyhow::bail!("You have to define either --source-endpoint or --source-region")
         }
-        (Some(_), None) => {
-            if let Providers::AwsS3 = source_provider {
-                event!(
-                    Level::ERROR,
-                    "For source-provider aws-s3, you need to specify --source-region as well"
-                );
-                std::process::exit(1);
-            }
+        (Providers::AwsS3, _, None) => {
+            anyhow::bail!("For source-provider aws-s3, you need to specify --source-region as well")
+        }
+        (Providers::Cellar, None, _) => {
+            anyhow::bail!("For source-provider cellar, you need to specify --source-endpoint")
         }
         _ => {}
     };
 
     let sync_start = std::time::Instant::now();
 
-    let source_provider_conf = ProviderConf::new(
-        source_endpoint.clone(),
-        source_region.clone(),
-        source_access_key.clone(),
-        source_secret_key.clone(),
+    let source_conf = ProviderConf::new(
+        source_endpoint,
+        source_region,
+        get_string(params, "source-access-key").expect("source-access-key is required"),
+        get_string(params, "source-secret-key").expect("source-secret-key is required"),
+        None,
+    );
+    let destination_conf = ProviderConf::new(
+        Some(destination_endpoint),
+        None,
+        get_string(params, "destination-access-key").expect("destination-access-key is required"),
+        get_string(params, "destination-secret-key").expect("destination-secret-key is required"),
         None,
     );
 
-    let buckets_to_migrate = if let Some(bucket) = source_bucket.as_ref() {
+    // (source bucket, destination bucket)
+    let buckets_to_migrate: Vec<(String, String)> = if let Some(bucket) = source_bucket {
         event!(Level::INFO, "Only bucket {} will be migrated", bucket);
-        vec![bucket.clone()]
+        let destination = destination_bucket.unwrap_or_else(|| bucket.clone());
+        vec![(bucket, format!("{destination_bucket_prefix}{destination}"))]
     } else {
-        event!(
-            Level::INFO,
-            "All buckets of this Cellar add-ons will be migrated"
-        );
+        event!(Level::INFO, "All buckets of this add-on will be migrated");
 
-        get_provider(&source_provider, source_provider_conf)
+        get_provider(&source_provider, source_conf.clone())
             .get_buckets()
-            .await?
+            .await
+            .map_err(|e| e.context("Failed to list the buckets of the source add-on"))?
+            .into_iter()
+            .map(|bucket| {
+                let destination = format!("{destination_bucket_prefix}{bucket}");
+                (bucket, destination)
+            })
+            .collect()
     };
+
+    event!(
+        Level::INFO,
+        "{} bucket(s) to migrate: {}",
+        buckets_to_migrate.len(),
+        buckets_to_migrate
+            .iter()
+            .map(|(src, dst)| format!("{src} -> {dst}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
 
     // First make sure the destination buckets exist / can be created
     // If not, exit now
-    if let Err(error) = migrate::create_destination_buckets(
-        destination_endpoint.clone(),
-        destination_access_key.clone(),
-        destination_secret_key.clone(),
-        destination_bucket.clone(),
-        destination_bucket_prefix.clone(),
-        &buckets_to_migrate,
-        dry_run,
-    )
-    .await
-    {
-        event!(
-            Level::ERROR,
-            "Error while creating destination buckets. Error = {:?}. Aborting now.",
-            error
-        );
-        std::process::exit(1);
-    }
+    let destination_client = get_provider(&Providers::Cellar, destination_conf.clone());
+    let destination_buckets: Vec<String> = buckets_to_migrate
+        .iter()
+        .map(|(_, dst)| dst.clone())
+        .collect();
+    migrate::create_destination_buckets(&destination_client, &destination_buckets, dry_run)
+        .await
+        .map_err(|e| e.context("Error while creating destination buckets. Aborting now."))?;
 
     let mut migration_results = Vec::with_capacity(buckets_to_migrate.len());
 
-    for bucket in &buckets_to_migrate {
+    for (bucket, destination_bucket) in &buckets_to_migrate {
         if dry_run {
             event!(
                 Level::INFO,
@@ -230,41 +260,18 @@ async fn migrate_command(params: &ArgMatches) -> anyhow::Result<()> {
         } else {
             event!(
                 Level::INFO,
-                "Bucket {} | Starting migration of bucket",
-                bucket
+                "Bucket {} | Starting migration of bucket to destination bucket {}",
+                bucket,
+                destination_bucket
             );
         }
 
-        let destination_bucket = if source_bucket.is_some() {
-            if buckets_to_migrate.len() == 1 {
-                destination_bucket.as_ref().unwrap_or(bucket)
-            } else {
-                panic!(
-                    "We can't have a source bucket specified but with multiple buckets to migrate"
-                );
-            }
-        } else {
-            bucket
-        };
-
-        event!(
-            Level::DEBUG,
-            "Bucket {} | Starting synchronization of bucket with destination bucket {}",
-            bucket,
-            destination_bucket
-        );
-
         let bucket_migration = BucketMigrationConfiguration {
             source_bucket: bucket.clone(),
-            source_access_key: source_access_key.clone(),
-            source_secret_key: source_secret_key.clone(),
-            source_endpoint: source_endpoint.clone(),
-            source_region: source_region.clone(),
+            source: source_conf.clone(),
             source_provider: source_provider.clone(),
-            destination_bucket: format!("{}{}", destination_bucket_prefix, destination_bucket),
-            destination_access_key: destination_access_key.clone(),
-            destination_secret_key: destination_secret_key.clone(),
-            destination_endpoint: destination_endpoint.clone(),
+            destination_bucket: destination_bucket.clone(),
+            destination: destination_conf.clone(),
             delete_destination_files,
             max_keys,
             chunk_size: multipart_upload_chunk_size,
@@ -282,13 +289,13 @@ async fn migrate_command(params: &ArgMatches) -> anyhow::Result<()> {
         let migration_result = migrate::migrate_bucket(bucket_migration).await;
 
         event!(
-            Level::TRACE,
+            Level::DEBUG,
             "Bucket {} | Migration result: {:#?}",
             bucket,
             migration_result
         );
 
-        if !dry_run {
+        if !dry_run && migration_result.is_ok() {
             event!(
                 Level::INFO,
                 "Bucket {} | Bucket has been synchronized",
@@ -299,58 +306,46 @@ async fn migrate_command(params: &ArgMatches) -> anyhow::Result<()> {
         migration_results.push(migration_result);
     }
 
+    let elapsed = sync_start.elapsed();
+
+    let all_stats = migration_results
+        .iter()
+        .filter_map(|result| match result {
+            Ok(stats) => Some(stats),
+            Err(error) => error
+                .downcast_ref::<BucketMigrationError>()
+                .map(|err| &err.stats),
+        })
+        .collect::<Vec<&BucketMigrationStats>>();
+
+    let total_sync_bytes: u64 = all_stats.iter().map(|s| s.synchronization_size).sum();
+    let total_objects_sync: usize = all_stats.iter().map(|s| s.total_files_sync).sum();
+
     if dry_run {
-        let all_stats = migration_results
-            .iter()
-            .filter_map(|result| match result {
-                Ok(stats) => Some(stats),
-                Err(error) => error
-                    .downcast_ref::<BucketMigrationError>()
-                    .map(|err| &err.stats),
-            })
-            .collect::<Vec<&BucketMigrationStats>>();
-
-        let total_sync_bytes = all_stats
-            .iter()
-            .fold(0, |acc, stats| acc + stats.synchronization_size);
-
-        let total_objects_sync: usize = all_stats
-            .iter()
-            .fold(0, |acc, stats| acc + stats.total_files_sync);
-
         event!(
             Level::INFO,
             "Total files to sync: {} for a total of {}",
             total_objects_sync,
-            ByteSize(total_sync_bytes as u64)
+            ByteSize(total_sync_bytes)
         );
 
         if delete_destination_files {
-            let total_objects_delete: usize = all_stats
-                .iter()
-                .fold(0, |acc, stats| acc + stats.total_files_delete);
-
-            let total_delete_bytes: usize = all_stats
-                .iter()
-                .fold(0, |acc, stats| acc + stats.delete_size);
+            let total_objects_delete: usize = all_stats.iter().map(|s| s.total_files_delete).sum();
+            let total_delete_bytes: u64 = all_stats.iter().map(|s| s.delete_size).sum();
 
             event!(
                 Level::INFO,
                 "Total files to delete: {} for a total of {}",
                 total_objects_delete,
-                ByteSize(total_delete_bytes as u64)
+                ByteSize(total_delete_bytes)
             );
         }
     }
 
-    let elapsed = sync_start.elapsed();
-
-    for (index, migration_result) in migration_results.iter().enumerate() {
-        let bucket = buckets_to_migrate
-            .get(index)
-            .expect("Bucket should be at index");
-
+    let mut failed_buckets = Vec::new();
+    for ((bucket, _), migration_result) in buckets_to_migrate.iter().zip(&migration_results) {
         if let Err(error) = migration_result {
+            failed_buckets.push(bucket.as_str());
             if let Some(err) = error.downcast_ref::<BucketMigrationError>() {
                 for f in &err.errors {
                     event!(Level::ERROR, "Bucket {} | {}", bucket, f);
@@ -358,7 +353,7 @@ async fn migrate_command(params: &ArgMatches) -> anyhow::Result<()> {
             } else {
                 event!(
                     Level::ERROR,
-                    "Bucket {} | Error during synchronization: {:#?}",
+                    "Bucket {} | Error during synchronization: {:#}",
                     bucket,
                     error
                 );
@@ -366,51 +361,59 @@ async fn migrate_command(params: &ArgMatches) -> anyhow::Result<()> {
         }
     }
 
-    let synchronization_size = migration_results.iter().fold(0, |acc, migration_result| {
-        let stats = match migration_result {
-            Ok(stats) => Some(stats),
-            Err(error) => error
-                .downcast_ref::<BucketMigrationError>()
-                .map(|error| &error.stats),
-        };
-
-        if let Some(bucket_stats) = stats {
-            acc + bucket_stats.synchronization_size
-        } else {
-            acc
-        }
-    });
-
     if dry_run {
-        event!(Level::INFO, "Dry run files diff took {:?}", elapsed,);
+        event!(Level::INFO, "Dry run files diff took {:?}", elapsed);
     } else {
         event!(
             Level::INFO,
-            "Sync took {:?} for {} ({}/s)",
+            "Sync took {:?} for {} objects, {} ({}/s)",
             elapsed,
-            ByteSize(synchronization_size as u64),
-            ByteSize((synchronization_size as f64 / elapsed.as_secs_f64()) as u64)
+            total_objects_sync,
+            ByteSize(total_sync_bytes),
+            ByteSize((total_sync_bytes as f64 / elapsed.as_secs_f64().max(0.001)) as u64)
         );
     }
 
-    Ok(())
+    if failed_buckets.is_empty() {
+        event!(
+            Level::INFO,
+            "{}",
+            if dry_run {
+                "DRY RUN SUCCESSFUL"
+            } else {
+                "MIGRATION SUCCESSFUL"
+            }
+        );
+        Ok(())
+    } else {
+        anyhow::bail!(
+            "{}: errors occurred on {} bucket(s): {}. Run the migration again to retry the failed objects.",
+            if dry_run {
+                "DRY RUN FAILED"
+            } else {
+                "MIGRATION FAILED"
+            },
+            failed_buckets.len(),
+            failed_buckets.join(", ")
+        )
+    }
 }
 
-unsafe fn increase_limits() -> anyhow::Result<()> {
+/// Raise the soft limit of open file descriptors to the hard limit:
+/// each parallel transfer keeps several connections open.
+#[cfg(unix)]
+fn increase_limits() -> anyhow::Result<()> {
     let mut limits = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
     };
 
-    if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) < 0 {
-        let error = libc::strerror(*libc::__errno_location());
-        let len = libc::strlen(error);
-        let error_msg = String::from_utf8(Vec::from_raw_parts(error as _, len, len))
-            .expect("We should have an UTF-8 error");
-        anyhow::bail!(format!(
+    // SAFETY: getrlimit only writes into the struct we give it
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) } < 0 {
+        anyhow::bail!(
             "Failed to get file descriptors limit: {}",
-            error_msg
-        ));
+            std::io::Error::last_os_error()
+        );
     }
 
     event!(
@@ -421,25 +424,41 @@ unsafe fn increase_limits() -> anyhow::Result<()> {
     );
 
     if limits.rlim_cur < limits.rlim_max {
-        limits.rlim_cur = limits.rlim_max;
         event!(
             Level::DEBUG,
             "Increasing file descriptors limit from {} to {}",
             limits.rlim_cur,
             limits.rlim_max
         );
+        limits.rlim_cur = limits.rlim_max;
 
-        if libc::setrlimit(libc::RLIMIT_NOFILE, &limits) < 0 {
-            let error = libc::strerror(*libc::__errno_location());
-            let len = libc::strlen(error);
-            let error_msg = String::from_utf8(Vec::from_raw_parts(error as _, len, len))
-                .expect("We should have an UTF-8 error");
-            anyhow::bail!(format!(
+        // SAFETY: setrlimit only reads the struct we give it
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limits) } < 0 {
+            anyhow::bail!(
                 "Failed to increase file descriptors limit: {}",
-                error_msg
-            ));
+                std::io::Error::last_os_error()
+            );
         }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_is_valid() {
+        cli().debug_assert();
+    }
+
+    #[test]
+    fn endpoint_parsing() {
+        assert_eq!(
+            parse_endpoint("https://cellar-c2.services.clever-cloud.com/").unwrap(),
+            "https://cellar-c2.services.clever-cloud.com"
+        );
+        assert!(parse_endpoint("cellar-c2.services.clever-cloud.com").is_err());
+    }
 }

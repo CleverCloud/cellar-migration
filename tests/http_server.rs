@@ -1,4 +1,3 @@
-use bytes;
 use http_body_util::{BodyExt, Empty};
 use hyper::Uri;
 use hyper_util::client::legacy::Client;
@@ -7,7 +6,7 @@ use std::net::TcpListener;
 use std::process::Stdio;
 use test_common::get_binary_path;
 use tokio::process::Command;
-use tokio::time::{sleep, Duration};
+use tokio::time::{Duration, sleep};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 

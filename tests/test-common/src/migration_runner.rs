@@ -119,12 +119,14 @@ pub async fn run_migration_cli(
         println!("launching cli: {} {}", binary_path, args.join(" "));
 
         let mut child = cmd.spawn()?;
-        let mut child_stdout = child.stdout.take().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::Other, "Failed to capture child stdout")
-        })?;
-        let mut child_stderr = child.stderr.take().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::Other, "Failed to capture child stderr")
-        })?;
+        let mut child_stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("Failed to capture child stdout"))?;
+        let mut child_stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| io::Error::other("Failed to capture child stderr"))?;
 
         let stdout_thread = std::thread::spawn(move || -> io::Result<()> {
             let mut buffer = [0u8; 4096];
@@ -164,10 +166,10 @@ pub async fn run_migration_cli(
 
         stdout_thread
             .join()
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "stdout thread panicked"))??;
+            .map_err(|_| io::Error::other("stdout thread panicked"))??;
         stderr_thread
             .join()
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "stderr thread panicked"))??;
+            .map_err(|_| io::Error::other("stderr thread panicked"))??;
 
         Ok(status)
     } else {

@@ -187,7 +187,7 @@ impl FileGenerator {
             context.consume(&buffer[..read]);
         }
 
-        let digest = context.compute();
+        let digest = context.finalize();
         Ok(format!("{:x}", digest))
     }
 

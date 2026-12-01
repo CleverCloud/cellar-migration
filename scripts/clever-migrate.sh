@@ -15,6 +15,8 @@
 #   scripts/clever-migrate.sh logs        Follow the logs of the migration task
 #   scripts/clever-migrate.sh status      Show the status and configuration of the migration task
 #   scripts/clever-migrate.sh cleanup     Delete the migration task application
+#   scripts/clever-migrate.sh local       Guided migration run from this machine instead of a task
+#                                         (needs cargo or a cellar-migration binary in the PATH)
 #
 # Options:
 #   -a, --alias <alias>   Alias of the migration application (when several are linked)
@@ -561,14 +563,17 @@ deploy_and_migrate() {
 }
 
 print_next_steps() {
+  local sync_command="${1:-$0 sync}" mode="${2:-task}"
+  local cleanup_line="6. Once everything works, delete the migration task: ${BOLD}$0 cleanup${RESET}"
+  [[ "${mode}" == "local" ]] && cleanup_line="6. Once everything works, and after a safety period, delete the source add-on."
   title "Next steps"
   cat <<EOF
 The data is copied, but your applications still use the source add-on. To switch without losing data:
 
   1. Run the migration again just before switching, to copy the latest changes (it only copies new or modified objects):
-       ${BOLD}$0 sync${RESET}
+       ${BOLD}${sync_command}${RESET}
   2. Stop the writes on the source (maintenance mode or stop the applications writing to it).
-  3. Run a last synchronization: ${BOLD}$0 sync${RESET}
+  3. Run a last synchronization: ${BOLD}${sync_command}${RESET}
   4. Point your applications to the destination add-on:
      - unlink the source add-on and link the destination one, or update their CELLAR_ADDON_* variables
        (the host changes: ${MIGRATION_DESTINATION_ENDPOINT#https://}).
@@ -578,11 +583,13 @@ The data is copied, but your applications still use the source add-on. To switch
      - CORS configuration (s3cmd getcors / s3cmd setcors),
      - lifecycle rules, versioning, static website configuration,
      - ACLs of the buckets themselves (object ACLs "public-read" are migrated).
-  6. Once everything works, delete the migration task: ${BOLD}$0 cleanup${RESET}
-     and, after a safety period, the source add-on.
-
-The task stops by itself after each run: it is only billed while it runs.
+  ${cleanup_line}
 EOF
+  if [[ "${mode}" != "local" ]]; then
+    echo "     and, after a safety period, the source add-on."
+    echo
+    echo "The task stops by itself after each run: it is only billed while it runs."
+  fi
 }
 
 cmd_setup() {
@@ -599,6 +606,132 @@ cmd_setup() {
   confirm "Apply this configuration?" y || exit 0
   apply_configuration
   deploy_and_migrate
+}
+
+# ---------------------------------------------------------------------------
+# Local mode: same assistant, but the migration runs on this machine
+# ---------------------------------------------------------------------------
+
+cpu_count() { getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 4; }
+
+# Fill LOCAL_BINARY with a migration binary: built from this repository, or found in the PATH
+prepare_local_binary() {
+  title "5/6 · Migration tool"
+  if command -v cargo >/dev/null 2>&1; then
+    info "Building the migration tool (the first build takes a few minutes)..."
+    (cd "${REPO_DIR}" && cargo build --release --locked --bin cellar-migration) ||
+      fail "The build failed (see above)."
+    LOCAL_BINARY="${REPO_DIR}/target/release/cellar-migration"
+  elif command -v cellar-migration >/dev/null 2>&1; then
+    LOCAL_BINARY="$(command -v cellar-migration)"
+    warn "cargo not found: using ${LOCAL_BINARY} ($("${LOCAL_BINARY}" --version 2>/dev/null || echo "unknown version"))."
+  else
+    fail "Install Rust (https://rustup.rs) to build the tool, or put a cellar-migration binary (see the GitHub releases) in your PATH."
+  fi
+  ok "Using ${LOCAL_BINARY}"
+}
+
+configure_local() {
+  title "4/6 · Local run"
+  if [[ "${SRC_REGION_ZONE}" == *hds* || "${DST_REGION_ZONE}" == *hds* ]]; then
+    warn "The data is hosted in an HDS zone: running locally makes health data transit through this machine."
+    hint "Prefer the Clever Cloud task ('$0 setup'), which runs in an HDS region."
+    confirm "Continue locally anyway?" n || exit 0
+  fi
+  hint "Everything is downloaded and uploaded through this machine: the speed depends on your connection."
+  local suggested=$(($(cpu_count) * THREADS_PER_CPU))
+  ((suggested > 32)) && suggested=32
+  MIGRATION_THREADS="$(ask "Number of objects transferred in parallel" "${suggested}")"
+}
+
+print_local_recap() {
+  title "Recap"
+  info "  Source       : ${SRC_LABEL}"
+  info "  Destination  : ${DST_LABEL}"
+  if [[ -n "${MIGRATION_SOURCE_BUCKET}" ]]; then
+    info "  Buckets      : ${MIGRATION_SOURCE_BUCKET} → ${MIGRATION_DESTINATION_BUCKET_PREFIX:+${MIGRATION_DESTINATION_BUCKET_PREFIX}-}${MIGRATION_DESTINATION_BUCKET}"
+  else
+    info "  Buckets      : all${MIGRATION_DESTINATION_BUCKET_PREFIX:+ (destination names prefixed with ${MIGRATION_DESTINATION_BUCKET_PREFIX}-)}"
+  fi
+  info "  Runs on      : this machine"
+  info "  Parallelism  : ${MIGRATION_THREADS} objects"
+  echo
+}
+
+# The migration tool reads its configuration from MIGRATION_* variables:
+# secrets are passed through the environment, never on the command line.
+export_local_configuration() {
+  local var
+  for var in MIGRATION_SOURCE_PROVIDER MIGRATION_SOURCE_ACCESS_KEY MIGRATION_SOURCE_SECRET_KEY \
+    MIGRATION_DESTINATION_ENDPOINT MIGRATION_DESTINATION_ACCESS_KEY MIGRATION_DESTINATION_SECRET_KEY \
+    MIGRATION_THREADS MIGRATION_SOURCE_ENDPOINT MIGRATION_SOURCE_REGION MIGRATION_SOURCE_BUCKET \
+    MIGRATION_DESTINATION_BUCKET MIGRATION_DESTINATION_BUCKET_PREFIX; do
+    if [[ -n "${!var:-}" ]]; then
+      export "${var?}"
+    else
+      unset "${var}"
+    fi
+  done
+  export RUST_LOG="${RUST_LOG:-info}"
+}
+
+# Run the migration locally. Sets FOLLOW_STATUS and FOLLOW_LOG like follow_task_logs.
+run_local() {
+  local execute="$1" status
+  local args=(migrate)
+  [[ "${execute}" == "true" ]] && args+=(--execute)
+  FOLLOW_LOG="$(mktemp -t cellar-migration-logs.XXXXXX)"
+
+  info "Starting the $([[ "${execute}" == "true" ]] && echo "migration" || echo "dry-run") (Ctrl+C stops it, running it again only copies what is missing)..."
+  trap 'echo; warn "Interrupted. Run the migration again to copy the remaining objects."; exit 130' INT
+  set +e
+  "${LOCAL_BINARY}" "${args[@]}" 2>&1 | tee "${FOLLOW_LOG}"
+  status=${PIPESTATUS[0]}
+  set -e
+  trap - INT
+
+  if ((status == 0)); then FOLLOW_STATUS="success"; else FOLLOW_STATUS="failed"; fi
+  report_run "${execute}"
+}
+
+cmd_local() {
+  check_requirements
+  # MIGRATION_* variables left in this shell would be read by the migration tool
+  local var
+  for var in $(compgen -e MIGRATION_ || true); do unset "${var}"; done
+
+  title "Cellar migration from this machine"
+  info "This assistant copies your buckets to a Cellar add-on, running the migration on this machine."
+  info "Nothing is deleted: the source is only read, the destination only receives objects."
+
+  configure_source
+  configure_destination
+  configure_buckets
+  configure_local
+  print_local_recap
+  confirm "Continue?" y || exit 0
+  prepare_local_binary
+  export_local_configuration
+
+  title "6/6 · Dry-run then migration"
+  info "The ${BOLD}dry-run${RESET} only lists the objects to copy, nothing is written."
+  run_local false
+  if [[ "${FOLLOW_STATUS}" == "failed" ]]; then
+    warn "Fix the errors above before migrating (credentials, bucket names already taken, ...), then run: $0 local"
+    exit 1
+  fi
+
+  echo
+  warn "The next step copies the objects to ${DST_LABEL}. Existing objects with the same name are overwritten."
+  confirm "Start the migration now?" n || exit 0
+  run_local true
+  [[ "${FOLLOW_STATUS}" == "success" ]] || exit 1
+  print_next_steps "answer yes to the 'synchronization again' question below (or run $0 local)" local
+
+  # Incremental synchronizations, e.g. right before and after stopping the writes on the source
+  while echo && confirm "Run an incremental synchronization again now (only new or modified objects)?" n; do
+    run_local true
+  done
 }
 
 # ---------------------------------------------------------------------------
@@ -660,7 +793,7 @@ main() {
         usage
         exit 0
         ;;
-      setup | dry-run | sync | logs | status | cleanup)
+      setup | dry-run | sync | logs | status | cleanup | local)
         command="$1"
         shift
         ;;
@@ -678,6 +811,7 @@ main() {
     logs) cmd_logs ;;
     status) cmd_status ;;
     cleanup) cmd_cleanup ;;
+    local) cmd_local ;;
   esac
 }
 

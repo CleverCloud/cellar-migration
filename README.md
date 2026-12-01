@@ -91,6 +91,14 @@ Then, to run the synchronization again (only new or modified objects are copied)
 ./scripts/clever-migrate.sh cleanup   # delete the migration application
 ```
 
+To run the migration from your own machine instead of a task (small add-ons, tests), use the same assistant in local mode.
+It builds the tool with `cargo` (or uses a `cellar-migration` binary from your `PATH`), runs a dry-run, the migration, then offers
+to run incremental synchronizations. Everything goes through your connection: avoid it for data hosted in an HDS zone.
+
+```shell
+./scripts/clever-migrate.sh local
+```
+
 What is **not** migrated: bucket policies, CORS configuration, lifecycle rules, versioning, static website configuration and bucket ACLs.
 Object metadata (content type, cache control, user metadata, ...) and public-read object ACLs are migrated.
 

@@ -17,7 +17,7 @@ You can download pre-built binaries in the [Releases section](https://github.com
 If your platform isn't supported or you prefer to compile it yourself, you can install [Rust](https://www.rust-lang.org/) and run as your regular user:
 
 ```
-cargo install --git https://github.com/CleverCloud/cellar-migration --tag v1.2.2
+cargo install --locked --git https://github.com/CleverCloud/cellar-migration
 ```
 
 It should then install the binary in `$HOME/.cargo/bin`.
@@ -44,7 +44,7 @@ To migrate a bucket, you'll want to use the `migrate` command. You'll have some 
 - `--destination-endpoint`
 - `--destination-bucket-prefix`
 
-You also have an option to specify the number of synchronization threads to use (default to the number of cores available) and a `--execute` flag to actually synchronize. By default,
+Each option can also be set with an environment variable (see `--help` and the table below). You also have an option to specify the number of objects synchronized in parallel (`--threads`, default to the number of cores available) and a `--execute` flag to actually synchronize. By default,
 it will only run in a dry mode and list files that need to be synchronized.
 
 You can also configure the multipart chunk size if needed, by default it is 100MB.
@@ -56,73 +56,83 @@ those file will probably end up being deleted.
 
 ![Clever Cloud logo](/assets/logo.png)
 
-For automatic migrations. Recommended for huge buckets.
+Recommended for huge buckets, and to migrate from one Cellar zone to another (e.g. when a Cellar zone is decommissioned).
+The tool runs as a Clever Cloud [task](https://www.clever.cloud/developers/doc/deploy/tasks/): an application that runs the migration
+once and stops. It is only billed while it runs, and can be started again at any time to copy the latest changes.
 
-### Requirements
+### Guided migration (recommended)
 
-- A [Clever Cloud](https://www.clever-cloud.com/fr/) account
-- Git or a GitHub account
-
-### Create a Cellar addon
-
-1. From you Clever Cloud dashboard, click on **Create** > an addon, then choose **Cellar S3 Storage**.
-
-![create addon](/assets/create-addon.png)
-![choose cellar](/assets/cellar.png)
-
-2. From your Cellar dashboard, create a bucket. Careful, you won't be able to change its name later.
-3. Cellar dashboard also contains the environement variables you'll need for running the script : `Host`, `Key_ID` and `Key_secret`. Copy them and save it somewhere safe, or download the pre-filled s3cfg file. You'll need it later.
-
- ![create bucket from addon dashboard](/assets/bucket.png)
-
-ℹ️ Note: This process has been tested with an existing bucket on Clever Cloud. The CLI, theorically, create a bucket when started and connected to a Cellar addon, but it's not stable enough to be guaranteed (but will be at some point ✌️).
-
-### Deploy this repository
-
-**Note**: To deploy from GitHub, you'll need to connect your GitHub account to Clever Cloud.
-
-1. Clone this repository with `git clone git@github.com:CleverCloud/cellar-migration.git` or fork it if you'll deploy from GitHub.
-2. From your Clever Cloud console, click on **Create** > an application then choose your preferred deployment method (Git ot GitHub). If deploying from GitHub, select this freshly forked repository.
-
-    ![step](/assets/deploy.png)
-
-3. Select a **Rust** runtime
-4. Edit the **scalability** options:
-
-  - ⚠️ disable automatic scalability
-  - select minimum size of `L` and maximum size of `3XL`
-
-5. Add the following **environment variables**:
-
-```
-CC_CACHE_DEPENDENCIES="true"
-CC_RUST_BIN="http-server"
-CC_WORKER_COMMAND="cargo run --bin cellar-migration --release -- migrate --source-access-key <src_access_key> --source-secret-key <src_secret_key> --source-bucket <src_bucket> --source-endpoint <src_endpoint> --source-provider <src_provider> --source-region <src_region> --destination-access-key <dst_access_key> --destination-secret-key <dst_secret_key> --destination-bucket <dst_bucket> --destination-endpoint https://cellar-c2.services.clever-cloud.com --threads [number]"
-CC_WORKER_RESTART_DELAY="60"
-PORT="8080"
-```
-
-Don't forget to modifiy the `CC_WORKER_COMMAND` with your own credentials, where:
-
-- `source` = **S3** bucket containing the objects you need to sync
-- `destination` = **Cellar** bucket that will receive the objects.
-- `threads`= We recommend a maximum number of threads of 5 times the number of vCPUS of the chosen instance size. So for a 3XL, it could be 80 threads.
-
-This step is when you take the Cellar credentials you saved and insert it in the command options. An example of what `CC_WORKER_COMMAND`  for migrating from AWS to Clever Cloud would look like this:
+Requirements: [clever-tools](https://github.com/CleverCloud/clever-tools) (logged in with `clever login`), `jq`, `git` and bash >= 4.
+The `aws` CLI is optional (used to display the source buckets).
 
 ```shell
---source-access-key <s3_access_key> --source-secret-key <s3_secret_key> --source-bucket <s3_bucket_name> --source-endpoint https://s3.amazonaws.com --source-provider aws-s3 --source-region <src_region> --destination-access-key <cellar_key_id> --destination-secret-key <cellar_key_secret> --destination-bucket <cellar_bucket_name> --destination-endpoint https://cellar-c2.services.clever-cloud.com --threads 16"
+git clone https://github.com/CleverCloud/cellar-migration.git
+cd cellar-migration
+./scripts/clever-migrate.sh
 ```
 
-Save changes and click on **Next**. If you're deploying from GitHub, the app will automatically start. If you are using Git, copy the commands from the console to push from your repository.
+The assistant:
 
-### Monitor with Grafana
+1. lets you pick the source: a Cellar add-on of one of your organisations (its credentials are read from the add-on), or any other S3 service;
+2. lets you pick (or create) the destination Cellar add-on;
+3. asks whether to migrate all the buckets of the source or a single one, and an optional prefix for the destination bucket names;
+4. creates a Rust task application, sized for the migration, in the region of your data (an HDS region when the data is in an HDS zone);
+5. deploys it in **dry-run** mode and shows what will be copied;
+6. after your confirmation, runs the migration and follows its logs until the end;
+7. explains how to switch your applications to the new add-on without losing data.
 
-After your Rust app is deployed, you can monitor its activity from the Clever Cloud integrated Grafana dashboard. Access it from **Home > Metrics in Grafana > Enable / Open Grafana**.
+Then, to run the synchronization again (only new or modified objects are copied), follow it, or clean up:
 
-Look for your Rust runtime and access its metrics. Watch carefully the RAM consumption, as if it goes above 80%, it means your instance is too small to run the process. You can easily edit this configuration from the console : click on your app > **Scalability** and choose a bigger instance.
+```shell
+./scripts/clever-migrate.sh sync      # incremental migration, e.g. right before switching your applications
+./scripts/clever-migrate.sh dry-run   # list what would be copied
+./scripts/clever-migrate.sh logs      # follow the logs
+./scripts/clever-migrate.sh status    # status and configuration (secrets hidden)
+./scripts/clever-migrate.sh cleanup   # delete the migration application
+```
 
-ℹ️ You can also configure alerting rules within Grafana from the **Alerting** option on your Grafana dashboard.
+What is **not** migrated: bucket policies, CORS configuration, lifecycle rules, versioning, static website configuration and bucket ACLs.
+Object metadata (content type, cache control, user metadata, ...) and public-read object ACLs are migrated.
+
+### Manual setup
+
+Every option of the `migrate` command can be given through an environment variable, which is how the task is configured:
+
+| Option | Environment variable |
+|---|---|
+| `--source-provider` (`cellar` or `aws-s3`) | `MIGRATION_SOURCE_PROVIDER` |
+| `--source-endpoint` | `MIGRATION_SOURCE_ENDPOINT` |
+| `--source-region` | `MIGRATION_SOURCE_REGION` |
+| `--source-access-key` / `--source-secret-key` | `MIGRATION_SOURCE_ACCESS_KEY` / `MIGRATION_SOURCE_SECRET_KEY` |
+| `--source-bucket` (all buckets if omitted) | `MIGRATION_SOURCE_BUCKET` |
+| `--destination-endpoint` | `MIGRATION_DESTINATION_ENDPOINT` |
+| `--destination-access-key` / `--destination-secret-key` | `MIGRATION_DESTINATION_ACCESS_KEY` / `MIGRATION_DESTINATION_SECRET_KEY` |
+| `--destination-bucket` | `MIGRATION_DESTINATION_BUCKET` |
+| `--destination-bucket-prefix` | `MIGRATION_DESTINATION_BUCKET_PREFIX` |
+| `--threads` | `MIGRATION_THREADS` |
+| `--multipart-chunk-size-mb` | `MIGRATION_MULTIPART_CHUNK_SIZE_MB` |
+| `--max-keys` | `MIGRATION_MAX_KEYS` |
+| `--execute` (`true` / `false`) | `MIGRATION_EXECUTE` |
+
+The Cellar credentials of an add-on are shown with `clever addon env <addon-id>` (`CELLAR_ADDON_HOST`, `CELLAR_ADDON_KEY_ID`, `CELLAR_ADDON_KEY_SECRET`).
+
+```shell
+clever create --type rust --task "./target/release/cellar-migration migrate" --region par --alias cellar-migration cellar-migration
+clever scale --alias cellar-migration --flavor L --build-flavor XL
+clever env set --alias cellar-migration CC_RUST_BIN cellar-migration
+clever env set --alias cellar-migration MIGRATION_SOURCE_PROVIDER cellar
+clever env set --alias cellar-migration MIGRATION_SOURCE_ENDPOINT https://<source CELLAR_ADDON_HOST>
+# ... the other MIGRATION_* variables, then:
+clever deploy --alias cellar-migration        # runs a dry-run
+clever logs --alias cellar-migration
+clever env set --alias cellar-migration MIGRATION_EXECUTE true
+clever restart --alias cellar-migration       # runs the migration, run it again to copy the latest changes
+```
+
+Each run ends with `DRY RUN SUCCESSFUL`, `MIGRATION SUCCESSFUL` or `... FAILED` in the logs, and the process exits with a non-zero code on failure.
+We recommend 4 parallel transfers (`MIGRATION_THREADS`) per vCPU of the instance, e.g. 24 for an `L` (6 vCPUs).
+
+You can monitor the instance from the Clever Cloud integrated Grafana dashboard (**Home > Metrics in Grafana**).
 
 ![alerting option in Grafana menu](/assets/alerting.png)
 
